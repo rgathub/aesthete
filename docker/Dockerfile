@@ -3,7 +3,8 @@
 # aesthete build. Stages:
 #   ffmpeg  - LGPL FFmpeg 7.1 built from source into /opt/ffmpeg
 #   dev     - ffmpeg + Rust toolchain; used by docker-compose.dev.yml
-#   runtime - placeholder, extended by later tasks
+#   build   - release binary
+#   runtime - slim image that is shipped
 #
 # Licence: FFmpeg is configured WITHOUT --enable-gpl and --enable-nonfree;
 # a build-time check below fails the image if either slips in.
@@ -68,10 +69,48 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
     && chmod -R a+w $RUSTUP_HOME $CARGO_HOME
 WORKDIR /src
 
-# Placeholder; later tasks copy the release binary and runtime libraries in.
+# Release build of the server.
+FROM dev AS build
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY web web
+RUN cargo build --release --locked && strip target/release/aesthete
+
+# Runtime: Debian slim + LGPL FFmpeg shared libraries + VA-API drivers.
+#   Intel: intel-media-va-driver (iHD, the free build from Debian main)
+#   AMD:   mesa-va-drivers
+#   NVIDIA: libcuda/libnvidia-encode are injected by the NVIDIA container
+#           runtime (NVIDIA_DRIVER_CAPABILITIES=video,compute); none are shipped.
 FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libva2 libva-drm2 libdav1d6 libwebp7 libwebpmux3 libfreetype6 libharfbuzz0b fonts-dejavu-core \
+        libva2 libva-drm2 libva-x11-2 libva-wayland2 libdrm2 \
+        intel-media-va-driver mesa-va-drivers \
+        libdav1d6 libwebp7 libwebpmux3 libwebpdemux2 libfreetype6 libharfbuzz0b \
+        fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ffmpeg /opt/ffmpeg/lib /opt/ffmpeg/lib
-ENV LD_LIBRARY_PATH=/opt/ffmpeg/lib
+RUN rm -rf /opt/ffmpeg/lib/pkgconfig /opt/ffmpeg/lib/*.a
+COPY --from=build /src/target/release/aesthete /usr/local/bin/aesthete
+ENV LD_LIBRARY_PATH=/opt/ffmpeg/lib \
+    NVIDIA_DRIVER_CAPABILITIES=video,compute \
+    RUST_LOG=info
+# Licence check repeated on the shipped libraries, and every library resolves.
+RUN --mount=type=bind,from=ffmpeg,source=/opt/ffmpeg/bin/ffmpeg,target=/tmp/ffmpeg \
+    if /tmp/ffmpeg -hide_banner -buildconf | grep -E 'enable-(gpl|nonfree)'; then \
+        echo "FFmpeg build is not LGPL" >&2; exit 1; fi \
+    && if ldd /usr/local/bin/aesthete /opt/ffmpeg/lib/*.so* | grep 'not found'; then \
+        echo "missing runtime library" >&2; exit 1; fi
+# Non-root user; `video`/`render` give access to /dev/dri (compose adds the
+# host's render GID with group_add when it differs).
+RUN groupadd -f render \
+    && useradd --system --uid 1000 --no-create-home --shell /usr/sbin/nologin \
+        --groups video,render aesthete \
+    && mkdir -p /tmp/hls && chown aesthete:aesthete /tmp/hls
+USER aesthete
+# /tmp/hls holds only a few seconds of segments; mount it as tmpfs
+# (compose: `tmpfs: [/tmp/hls]`) so they never touch disk.
+VOLUME /media
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["/usr/local/bin/aesthete", "--healthcheck"]
+ENTRYPOINT ["/usr/local/bin/aesthete"]

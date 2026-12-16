@@ -1,12 +1,175 @@
 # aesthete
 
-A headless Linux server, shipped as a Docker image, that plays one slideshow of
-pictures and videos from a mounted folder and serves it as a live HLS stream to
-any screen on the LAN.
+A headless slideshow server. It runs in one Docker container, plays a slideshow of the
+pictures and videos in a folder, and serves it as **one live HLS stream** that any number of
+screens on your local network can watch: browsers, smart TVs, Fire TV, Google TV, a
+Raspberry Pi.
 
-Work in progress. Development happens in Docker:
+- One shared show: every screen sees the same stream (5–10 s behind real time, not in exact sync).
+- Screens need nothing special: a browser, VLC or mpv.
+- Pictures and videos, with their sound, in the same show.
+- H.264 encoding on Intel/AMD (VA-API) or NVIDIA (NVENC) GPUs, software fallback (OpenH264).
+- Built to run unattended: files that fail to decode are skipped, new files are picked up on
+  the next pass, and a watchdog restarts a stuck stream.
+- Nothing on the network can change the show: no remote, no API, no controls.
 
-    docker compose -f docker-compose.dev.yml build
-    docker compose -f docker-compose.dev.yml run --rm dev cargo run
+## Quick start
 
-FFmpeg is built from source under the LGPL (no `--enable-gpl`/`--enable-nonfree`).
+```sh
+git clone <this repository> aesthete && cd aesthete
+mkdir media                      # or point the volume at your own folder
+docker compose up -d --build     # Intel/AMD or CPU only
+```
+
+Open `http://<server>:8080/` in a browser, or play `http://<server>:8080/live.m3u8` in VLC.
+The first picture appears a few seconds after start-up.
+
+Edit the `volumes:` line in `docker-compose.yml` to mount your media folder. It is mounted
+read-only; aesthete never writes to it.
+
+### Intel or AMD GPU (VA-API)
+
+`docker-compose.yml` passes `/dev/dri` into the container. The image contains the Intel
+(`iHD`, from Debian's free `intel-media-va-driver`) and AMD (Mesa `radeonsi`) VA-API
+drivers. The container runs as a non-root user in the `video` and `render` groups; if your
+host's render node belongs to a group with a different ID, add it:
+
+```sh
+stat -c %g /dev/dri/renderD128   # e.g. 105
+```
+
+and uncomment `group_add: ["105"]` in the compose file.
+
+Without a GPU, delete the `devices:` entry. `ENCODER=auto` then uses software encoding.
+
+### NVIDIA GPU (NVENC)
+
+Install the NVIDIA driver and the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/)
+on the host (on Unraid: the *Nvidia Driver* plugin), then:
+
+```sh
+docker compose -f docker-compose.nvidia.yml up -d --build
+```
+
+The image ships no NVIDIA libraries: `libcuda` and `libnvidia-encode` are mounted in by the
+NVIDIA container runtime, which the compose file requests with the `video` and `compute`
+capabilities. Without that runtime NVENC fails its test encode and aesthete falls back to the
+next encoder (see the start-up log).
+
+## Settings
+
+Every setting is an environment variable with a matching command-line option
+(`DELAY=5` is the same as `--delay 5`).
+
+| Variable     | Option         | Default     | Meaning |
+|--------------|----------------|-------------|---------|
+| `MEDIA`      | `--media`      | `/media`    | Folder of pictures and videos. |
+| `DELAY`      | `--delay`      | `10`        | Seconds each picture is shown (at least 1). Videos play to the end. |
+| `SHUFFLE`    | `--shuffle`    | `0`         | `1` shuffles the show; it is reshuffled on every pass. |
+| `RECURSIVE`  | `--recursive`  | `1`         | `1` includes sub-folders. |
+| `SORT`       | `--sort`       | `name`      | Order when not shuffling: `name` (natural: `2` before `10`), `mtime`, `none`. |
+| `ENCODER`    | `--encoder`    | `auto`      | `auto`, `vaapi`, `nvenc` or `software`. |
+| `GPU`        | `--gpu`        | unset       | Which GPU: a render node such as `/dev/dri/renderD129` for VA-API, or an index such as `1` for NVIDIA. |
+| `RESOLUTION` | `--resolution` | `1920x1080` | Output size, `WIDTHxHEIGHT`, both even. |
+| `FPS`        | `--fps`        | `30`        | Output frame rate. |
+| `CAPTION`    | `--caption`    | unset       | Caption line burned into the picture (see below). |
+| `PORT`       | `--port`       | `8080`      | HTTP port inside the container. |
+
+`RUST_LOG` (default `info`) sets the log level. `aesthete --help` lists the options.
+
+### GPU selection
+
+With `ENCODER=auto` and no `GPU`, aesthete tries NVIDIA devices first, then VA-API render
+nodes in name order (`renderD128`, `renderD129`, …), then software. Each candidate must pass a
+one-frame test encode; a device that is present but broken (wrong driver, NVIDIA runtime
+missing) is logged and skipped. The log lists every device found and the one chosen:
+
+```sh
+docker compose logs aesthete | grep encoder
+```
+
+Only one GPU encodes: the show is encoded once for all screens, so a second GPU adds nothing.
+`ENCODER=vaapi` or `nvenc` restricts the search to that kind; `GPU` pins one device.
+
+### Captions
+
+`CAPTION` is a template, not a command; nothing is executed. Codes:
+
+| Code | Replaced by |
+|------|-------------|
+| `%f` | full path of the file (e.g. `/media/2024/beach.jpg`) |
+| `%n` | file name |
+| `%u` | position in the show (from 1) |
+| `%l` | number of items in the show |
+| `%w`, `%h` | source width and height |
+| `%%` | a literal `%` |
+
+Example: `CAPTION="%n  (%u/%l)"`.
+
+## Watching
+
+| Device | How |
+|--------|-----|
+| Any browser (PC, phone, smart-TV browser) | Open `http://<server>:8080/`. Safari and most TVs play HLS natively; other browsers use the bundled hls.js. Click or tap once if the browser blocks autoplay with sound. |
+| VLC (desktop) | *Media → Open Network Stream* → `http://<server>:8080/live.m3u8`. |
+| Fire TV | Install VLC from the Amazon Appstore → *Browsing → New stream* → `http://<server>:8080/live.m3u8`. |
+| Google TV / Android TV | Install VLC from Google Play → *Browsing → Stream* → `http://<server>:8080/live.m3u8`. |
+| Raspberry Pi 3 or newer | `mpv --fs --loop=inf --hwdec=auto http://<server>:8080/live.m3u8` (add it to autostart for a kiosk). |
+
+Use the server's LAN IP address or host name, not `localhost`. The stream is H.264 High /
+AAC-LC 48 kHz stereo in 2-second MPEG-TS segments, which all of the above decode in hardware.
+
+## Formats
+
+- **Pictures:** JPEG, PNG, GIF (animated GIFs animate), WebP, AVIF, BMP, TIFF, HEIC/HEIF.
+  EXIF orientation is honoured. RAW files (`.dng`, `.cr2`, `.nef`, `.arw`) are tried, but
+  FFmpeg decodes only some DNGs; the rest are skipped with a log line.
+- **Videos:** whatever the bundled FFmpeg 7.1 decodes: H.264, HEVC, VP8/VP9, AV1, MPEG-2/4
+  and more, in MP4, MOV, MKV, WebM, AVI, MPEG-TS, 3GP and others. Videos without sound get
+  silence; other sizes and frame rates are scaled, letterboxed and converted.
+- Files are recognised by extension; hidden files are ignored.
+
+An empty or unreadable folder shows a "No media found" slide and is rescanned every minute.
+
+## Troubleshooting
+
+- **Black page / "cannot play":** check `http://<server>:8080/live.m3u8` returns a playlist.
+  If it returns 404, the stream has not started yet; look at `docker compose logs`.
+- **Software encoding although a GPU is present:** the log says why the device failed its
+  test encode. Usual causes: `/dev/dri` not passed in, the render node's group not added
+  (`group_add`), or, for NVIDIA, the container toolkit missing.
+- **`Permission denied` creating `/tmp/hls/live.m3u8`:** the tmpfs must be writable by the
+  non-root user; keep `mode=1777` on the `tmpfs:` line.
+- **Container keeps restarting:** the watchdog exits (code 1) when no new segment is written
+  for 30 s, and `restart: unless-stopped` brings it back. Repeated restarts mean the encoder
+  stalls; try `ENCODER=software` to confirm, and report the log.
+- **Health status:** `docker inspect -f '{{.State.Health.Status}}' <container>` is `healthy`
+  while `live.m3u8` is less than 30 s old (checked by `aesthete --healthcheck`).
+- **A file never shows:** it was skipped; search the log for `skipping`.
+- **Stuttering in software mode:** OpenH264 at 1080p30 needs a reasonably modern CPU; try
+  `RESOLUTION=1280x720` or `FPS=25`.
+
+## Building from source
+
+Everything builds in Docker; there is no native build.
+
+```sh
+docker build --target runtime -t aesthete -f docker/Dockerfile .      # the image
+docker compose -f docker-compose.dev.yml run --rm dev cargo test      # tests
+```
+
+The Dockerfile builds FFmpeg 7.1.1 and OpenH264 2.4.1 from source (pinned tags at the top
+of `docker/Dockerfile`) and fails the build if FFmpeg was configured with `--enable-gpl` or
+`--enable-nonfree`.
+
+## Licence
+
+aesthete is MIT-licensed (see `LICENSE`). The image also contains FFmpeg (LGPL-2.1-or-later,
+dynamically linked, built without GPL or non-free parts), OpenH264 (BSD-2-Clause), hls.js
+(Apache-2.0), DejaVu fonts and Debian packages under their own licences; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No x264, x265 or other GPL encoder is used.
+
+H.264 and AAC are patent-encumbered formats. OpenH264 is built from source here, so Cisco's
+patent licence for its binary releases does **not** apply; where those patents matter to you,
+use a hardware encoder.
