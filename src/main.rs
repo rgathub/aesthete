@@ -1,14 +1,14 @@
 mod caption;
 mod config;
-#[allow(dead_code)]
 mod encoder;
 mod scanner;
-#[allow(dead_code)]
+mod show;
 mod sink;
 #[allow(dead_code)]
 mod source;
 
 use std::ffi::CStr;
+use std::path::PathBuf;
 
 use config::Config;
 
@@ -19,6 +19,21 @@ fn main() -> anyhow::Result<()> {
     ffmpeg_next::init()?;
     // SAFETY: av_version_info returns a pointer to a static NUL-terminated string.
     let version = unsafe { CStr::from_ptr(ffmpeg_next::ffi::av_version_info()) }.to_string_lossy();
-    println!("FFmpeg {}", version.trim_start_matches('n'));
-    Ok(())
+    log::info!("FFmpeg {}", version.trim_start_matches('n'));
+
+    let enc = encoder::choose(&config)?;
+    let dir = hls_dir()?;
+    let sink = sink::Sink::open(&dir, &config, &enc)?;
+    // Hooks for later tasks: the HTTP server serves `dir`, the watchdog
+    // watches its newest segment.
+    show::run(config, sink, show::RealClock)
 }
+
+/// Create the HLS output directory and return its path.
+fn hls_dir() -> anyhow::Result<PathBuf> {
+    let dir = PathBuf::from(HLS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+const HLS_DIR: &str = "/tmp/hls";
