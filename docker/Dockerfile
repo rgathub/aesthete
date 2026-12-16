@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1
+#
+# aesthete build. Stages:
+#   ffmpeg  - LGPL FFmpeg 7.1 built from source into /opt/ffmpeg
+#   dev     - ffmpeg + Rust toolchain; used by docker-compose.dev.yml
+#   runtime - placeholder, extended by later tasks
+#
+# Licence: FFmpeg is configured WITHOUT --enable-gpl and --enable-nonfree;
+# a build-time check below fails the image if either slips in.
+#
+# Sources and versions (pinned):
+#   FFmpeg            n7.1.1   (built from source, LGPL-2.1+)
+#   OpenH264          v2.4.1   (built from source, BSD-2-Clause)
+#   nv-codec-headers  n12.2.72.0 (headers only, MIT)
+#   libva, dav1d, libwebp, freetype: Debian bookworm packages
+#     (libva-dev 2.17 MIT, libdav1d-dev 1.0 BSD-2, libwebp-dev 1.2.4 BSD-3,
+#      libfreetype-dev 2.12 FTL/GPLv2 dual - used under FTL). None is GPL-only,
+#     so distro packages are used for speed instead of building from source.
+
+ARG DEBIAN_IMAGE=debian:bookworm-slim
+
+FROM ${DEBIAN_IMAGE} AS ffmpeg
+ARG FFMPEG_VERSION=n7.1.1
+ARG OPENH264_VERSION=v2.4.1
+ARG NVCODEC_VERSION=n12.2.72.0
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates git build-essential pkg-config nasm meson ninja-build \
+        libva-dev libdav1d-dev libwebp-dev libfreetype-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN git clone --depth 1 --branch ${NVCODEC_VERSION} https://github.com/FFmpeg/nv-codec-headers.git \
+    && make -C nv-codec-headers install PREFIX=/opt/ffmpeg
+RUN git clone --depth 1 --branch ${OPENH264_VERSION} https://github.com/cisco/openh264.git \
+    && make -C openh264 -j"$(nproc)" PREFIX=/opt/ffmpeg install-shared
+RUN git clone --depth 1 --branch ${FFMPEG_VERSION} https://git.ffmpeg.org/ffmpeg.git \
+    && cd ffmpeg \
+    && PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig ./configure \
+        --prefix=/opt/ffmpeg \
+        --enable-shared --disable-static \
+        --enable-vaapi --enable-nvenc \
+        --enable-libopenh264 --enable-libdav1d --enable-libwebp --enable-libfreetype \
+        --disable-doc \
+        --extra-ldflags=-Wl,-rpath,/opt/ffmpeg/lib \
+    && make -j"$(nproc)" && make install \
+    && cd .. && rm -rf ffmpeg openh264 nv-codec-headers
+ENV PATH=/opt/ffmpeg/bin:$PATH \
+    LD_LIBRARY_PATH=/opt/ffmpeg/lib \
+    PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+# Licence and encoder checks: fail the build on GPL/nonfree, or a missing encoder.
+RUN if ffmpeg -hide_banner -buildconf | grep -E 'enable-(gpl|nonfree)'; then \
+        echo "FFmpeg build is not LGPL" >&2; exit 1; fi \
+    && enc="$(ffmpeg -hide_banner -encoders)" \
+    && for e in h264_vaapi h264_nvenc libopenh264; do \
+        echo "$enc" | grep -q " $e " || { echo "missing encoder $e" >&2; exit 1; }; \
+        echo "encoder ok: $e"; done
+
+FROM ffmpeg AS dev
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl clang libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/opt/ffmpeg/bin:$PATH
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+        --default-toolchain stable --component clippy,rustfmt \
+    && chmod -R a+w $RUSTUP_HOME $CARGO_HOME
+WORKDIR /src
+
+# Placeholder; later tasks copy the release binary and runtime libraries in.
+FROM ${DEBIAN_IMAGE} AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libva2 libva-drm2 libdav1d6 libwebp7 libwebpmux3 libfreetype6 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ffmpeg /opt/ffmpeg/lib /opt/ffmpeg/lib
+ENV LD_LIBRARY_PATH=/opt/ffmpeg/lib
