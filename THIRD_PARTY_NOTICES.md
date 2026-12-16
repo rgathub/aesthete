@@ -24,6 +24,11 @@ See the License for the specific language governing permissions and limitations.
 - Configured **without** `--enable-gpl` and `--enable-nonfree`; the build fails if either is
   present. Linked dynamically (`/opt/ffmpeg/lib/*.so`), so the libraries can be replaced.
 
+On request, for at least three years from the date you received the image, the
+maintainer will provide the complete corresponding source of the FFmpeg (and OpenH264) build
+shipped in it; open an issue on the project's repository. The source can also be rebuilt
+exactly from the pinned tags with `docker build --target ffmpeg -f docker/Dockerfile .`.
+
 FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
 
 ## OpenH264

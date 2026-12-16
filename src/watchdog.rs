@@ -45,12 +45,7 @@ pub fn is_fresh(path: &Path, max_age: Duration) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
-        .and_then(|t| {
-            SystemTime::now()
-                .duration_since(t)
-                .ok()
-                .or(Some(Duration::ZERO))
-        })
+        .map(|t| SystemTime::now().duration_since(t).unwrap_or_default())
         .is_some_and(|age| age < max_age)
 }
 

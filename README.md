@@ -40,7 +40,8 @@ stat -c %g /dev/dri/renderD128   # e.g. 105
 
 and uncomment `group_add: ["105"]` in the compose file.
 
-Without a GPU, delete the `devices:` entry. `ENCODER=auto` then uses software encoding.
+On a host with no `/dev/dri` (no GPU, or Docker Desktop on Windows/macOS), delete the
+`devices:` entry, or compose refuses to start. `ENCODER=auto` then uses software encoding.
 
 ### NVIDIA GPU (NVENC)
 
@@ -54,8 +55,10 @@ docker compose -f docker-compose.nvidia.yml up -d --build
 
 The image ships no NVIDIA libraries: `libcuda` and `libnvidia-encode` are mounted in by the
 NVIDIA container runtime, which the compose file requests with the `video` and `compute`
-capabilities. Without that runtime NVENC fails its test encode and aesthete falls back to the
+capabilities (plus the generic `gpu`). Without that runtime NVENC fails its test encode and aesthete falls back to the
 next encoder (see the start-up log).
+
+Both compose files cap Docker's logs at 3 × 10 MB (`logging:`).
 
 ## Settings
 

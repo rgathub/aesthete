@@ -169,6 +169,9 @@ impl Sink {
             let mut p = Packet::empty();
             match self.audio.receive_packet(&mut p) {
                 Ok(()) => {
+                    if p.duration() <= 0 {
+                        p.set_duration(AAC_FRAME as i64); // in 1/48000
+                    }
                     p.set_stream(1);
                     p.rescale_ts(self.a_tb, self.out.stream(1).unwrap().time_base());
                     p.write_interleaved(&mut self.out)?;
@@ -262,10 +265,11 @@ mod tests {
         for st in ictx.streams() {
             let p = st.parameters();
             // SAFETY: reading plain fields of valid codec parameters.
-            let (prof, w, h, rate, ch) = unsafe {
+            let (prof, level, w, h, rate, ch) = unsafe {
                 let p = &*p.as_ptr();
                 (
                     p.profile,
+                    p.level,
                     p.width,
                     p.height,
                     p.sample_rate,
@@ -275,6 +279,7 @@ mod tests {
             match p.id() {
                 codec::Id::H264 => {
                     assert_eq!(prof, ffmpeg::ffi::AV_PROFILE_H264_HIGH as i32);
+                    assert_eq!(level, 41, "H.264 level");
                     assert_eq!((w, h), (1920, 1080));
                     saw_v = true;
                 }
@@ -286,6 +291,14 @@ mod tests {
             }
         }
         assert!(saw_v && saw_a);
+        let mut ictx = format::input(&dir.join(segs[0])).unwrap();
+        for (st, p) in ictx.packets() {
+            assert!(
+                p.duration() > 0,
+                "stream {} packet without duration",
+                st.index()
+            );
+        }
     }
 
     #[test]
