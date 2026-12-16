@@ -1,0 +1,19 @@
+# Dev container: all cargo commands run here, e.g.
+#   docker compose -f docker-compose.dev.yml run --rm dev cargo test
+services:
+  dev:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: dev
+    image: aesthete-dev
+    volumes:
+      - .:/src
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/src/target
+    environment:
+      CARGO_TARGET_DIR: /src/target
+    working_dir: /src
+volumes:
+  cargo-registry:
+  cargo-target:
