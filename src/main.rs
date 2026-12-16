@@ -2,6 +2,7 @@ mod caption;
 mod config;
 mod encoder;
 mod scanner;
+mod server;
 mod show;
 mod sink;
 #[allow(dead_code)]
@@ -24,6 +25,7 @@ fn main() -> anyhow::Result<()> {
     let enc = encoder::choose(&config)?;
     let dir = hls_dir()?;
     let sink = sink::Sink::open(&dir, &config, &enc)?;
+    server::serve(dir.clone(), config.port)?;
     // Hooks for later tasks: the HTTP server serves `dir`, the watchdog
     // watches its newest segment.
     show::run(config, sink, show::RealClock)
