@@ -1,6 +1,10 @@
 mod caption;
 mod config;
+#[allow(dead_code)]
+mod encoder;
 mod scanner;
+#[allow(dead_code)]
+mod sink;
 
 use std::ffi::CStr;
 
