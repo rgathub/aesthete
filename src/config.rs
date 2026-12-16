@@ -1,0 +1,238 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Parser, ValueEnum};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum SortMode {
+    Name,
+    Mtime,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum EncoderChoice {
+    Auto,
+    Vaapi,
+    Nvenc,
+    Software,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub media: PathBuf,
+    pub delay: Duration,
+    pub shuffle: bool,
+    pub recursive: bool,
+    pub sort: SortMode,
+    pub encoder: EncoderChoice,
+    pub gpu: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub caption: Option<String>,
+    pub port: u16,
+}
+
+/// Raw command-line / environment form; validated into [`Config`].
+#[derive(Parser, Debug)]
+#[command(name = "aesthete", version, about = "Headless HLS slideshow server")]
+struct Args {
+    /// Folder of pictures and videos to show
+    #[arg(long, env = "MEDIA", default_value = "/media")]
+    media: PathBuf,
+    /// Seconds each picture is shown (at least 1)
+    #[arg(long, env = "DELAY", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
+    delay: u64,
+    /// Shuffle the show order (0 or 1)
+    #[arg(long, env = "SHUFFLE", default_value = "0", action = clap::ArgAction::Set, value_parser = parse_bool)]
+    shuffle: bool,
+    /// Scan sub-folders (0 or 1)
+    #[arg(long, env = "RECURSIVE", default_value = "1", action = clap::ArgAction::Set, value_parser = parse_bool)]
+    recursive: bool,
+    /// Order when not shuffling
+    #[arg(long, env = "SORT", value_enum, default_value = "name")]
+    sort: SortMode,
+    /// Video encoder
+    #[arg(long, env = "ENCODER", value_enum, default_value = "auto")]
+    encoder: EncoderChoice,
+    /// GPU to use (index or device path)
+    #[arg(long, env = "GPU")]
+    gpu: Option<String>,
+    /// Output size, WIDTHxHEIGHT (both even)
+    #[arg(long, env = "RESOLUTION", default_value = "1920x1080", value_parser = parse_resolution)]
+    resolution: (u32, u32),
+    /// Output frame rate
+    #[arg(long, env = "FPS", default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=240))]
+    fps: u32,
+    /// Caption template (%f %n %u %l %w %h %%)
+    #[arg(long, env = "CAPTION")]
+    caption: Option<String>,
+    /// HTTP port
+    #[arg(long, env = "PORT", default_value_t = 8080, value_parser = clap::value_parser!(u16).range(1..))]
+    port: u16,
+}
+
+fn parse_bool(s: &str) -> Result<bool, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        _ => Err(format!("expected 0 or 1, got '{s}'")),
+    }
+}
+
+fn parse_resolution(s: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("expected WIDTHxHEIGHT such as 1920x1080, got '{s}'");
+    let (w, h) = s.split_once(['x', 'X']).ok_or_else(bad)?;
+    let w: u32 = w.parse().map_err(|_| bad())?;
+    let h: u32 = h.parse().map_err(|_| bad())?;
+    if w == 0 || h == 0 {
+        return Err(bad());
+    }
+    if w % 2 != 0 || h % 2 != 0 {
+        return Err(format!("width and height must be even for yuv420p, got {w}x{h}"));
+    }
+    Ok((w, h))
+}
+
+impl Config {
+    pub fn parse_from<I>(args: I) -> anyhow::Result<Config>
+    where
+        I: IntoIterator,
+        I::Item: Into<std::ffi::OsString> + Clone,
+    {
+        let a = Args::try_parse_from(args).map_err(|e| anyhow::anyhow!("{}", e.render()))?;
+        Ok(Config {
+            media: a.media,
+            delay: Duration::from_secs(a.delay),
+            shuffle: a.shuffle,
+            recursive: a.recursive,
+            sort: a.sort,
+            encoder: a.encoder,
+            gpu: a.gpu.filter(|g| !g.is_empty()),
+            width: a.resolution.0,
+            height: a.resolution.1,
+            fps: a.fps,
+            caption: a.caption.filter(|c| !c.is_empty()),
+            port: a.port,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    const VARS: [&str; 11] = [
+        "MEDIA", "DELAY", "SHUFFLE", "RECURSIVE", "SORT", "ENCODER", "GPU", "RESOLUTION", "FPS",
+        "CAPTION", "PORT",
+    ];
+
+    /// Run `f` with exactly the given env vars set (all others cleared).
+    fn with_env<T>(set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialised by ENV_LOCK; every test touching config takes it.
+        unsafe {
+            for v in VARS {
+                std::env::remove_var(v);
+            }
+            for (k, v) in set {
+                std::env::set_var(k, v);
+            }
+        }
+        let r = f();
+        unsafe {
+            for v in VARS {
+                std::env::remove_var(v);
+            }
+        }
+        r
+    }
+
+    fn parse(args: &[&str]) -> anyhow::Result<Config> {
+        let mut v = vec!["aesthete"];
+        v.extend_from_slice(args);
+        Config::parse_from(v)
+    }
+
+    #[test]
+    fn defaults_match_global_constraints() {
+        let c = with_env(&[], || parse(&[]).unwrap());
+        assert_eq!(c.media, PathBuf::from("/media"));
+        assert_eq!(c.delay, Duration::from_secs(10));
+        assert!(!c.shuffle);
+        assert!(c.recursive);
+        assert_eq!(c.sort, SortMode::Name);
+        assert_eq!(c.encoder, EncoderChoice::Auto);
+        assert_eq!(c.gpu, None);
+        assert_eq!((c.width, c.height), (1920, 1080));
+        assert_eq!(c.fps, 30);
+        assert_eq!(c.caption, None);
+        assert_eq!(c.port, 8080);
+    }
+
+    #[test]
+    fn resolution_flag() {
+        let c = with_env(&[], || parse(&["--resolution", "1280x720"]).unwrap());
+        assert_eq!((c.width, c.height), (1280, 720));
+    }
+
+    #[test]
+    fn bad_resolution_env_names_the_flag() {
+        let e = with_env(&[("RESOLUTION", "4k")], || parse(&[]).unwrap_err());
+        assert!(e.to_string().contains("--resolution"), "{e}");
+    }
+
+    #[test]
+    fn odd_width_rejected() {
+        let e = with_env(&[], || parse(&["--resolution", "1281x720"]).unwrap_err());
+        assert!(e.to_string().contains("even"), "{e}");
+    }
+
+    #[test]
+    fn odd_height_rejected() {
+        assert!(with_env(&[], || parse(&["--resolution", "1280x721"])).is_err());
+    }
+
+    #[test]
+    fn zero_delay_rejected() {
+        let e = with_env(&[("DELAY", "0")], || parse(&[]).unwrap_err());
+        assert!(e.to_string().contains("--delay"), "{e}");
+    }
+
+    #[test]
+    fn shuffle_env() {
+        let c = with_env(&[("SHUFFLE", "1")], || parse(&[]).unwrap());
+        assert!(c.shuffle);
+    }
+
+    #[test]
+    fn recursive_off_and_enums_from_flags() {
+        let c = with_env(&[], || {
+            parse(&[
+                "--recursive", "0", "--sort", "mtime", "--encoder", "nvenc", "--gpu", "1",
+                "--caption", "%n", "--port", "9000", "--fps", "25", "--media", "/x", "--delay",
+                "3",
+            ])
+            .unwrap()
+        });
+        assert!(!c.recursive);
+        assert_eq!(c.sort, SortMode::Mtime);
+        assert_eq!(c.encoder, EncoderChoice::Nvenc);
+        assert_eq!(c.gpu.as_deref(), Some("1"));
+        assert_eq!(c.caption.as_deref(), Some("%n"));
+        assert_eq!((c.port, c.fps, c.delay), (9000, 25, Duration::from_secs(3)));
+        assert_eq!(c.media, PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn invalid_choices_rejected() {
+        assert!(with_env(&[], || parse(&["--sort", "random"])).is_err());
+        assert!(with_env(&[], || parse(&["--encoder", "x264"])).is_err());
+        assert!(with_env(&[], || parse(&["--fps", "0"])).is_err());
+    }
+}
