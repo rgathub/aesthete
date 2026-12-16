@@ -5,6 +5,8 @@ mod encoder;
 mod scanner;
 #[allow(dead_code)]
 mod sink;
+#[allow(dead_code)]
+mod source;
 
 use std::ffi::CStr;
 
