@@ -187,6 +187,9 @@ impl Drop for HwDevice {
 /// pass through a `format=nv12,hwupload` graph first.
 pub struct VideoEncoder {
     enc: encoder::video::Encoder,
+    /// Rewrites the SPS level to 4.1 (OpenH264 ignores the requested level
+    /// and picks the lowest that fits, 4.0 at 1080p30).
+    level_fix: Option<LevelFix>,
     upload: Option<filter::Graph>,
     // Dropped after `upload` and `enc` (field order), which hold references.
     _hw: Option<HwDevice>,
@@ -259,8 +262,14 @@ impl VideoEncoder {
         let enc = ctx
             .open_with(opts)
             .with_context(|| format!("opening {}", describe(c)))?;
+        let level_fix = if c.name == VAAPI || c.name == NVENC {
+            None
+        } else {
+            Some(LevelFix::new(&enc)?)
+        };
         Ok(VideoEncoder {
             enc,
+            level_fix,
             upload,
             _hw: hw,
         })
@@ -313,13 +322,108 @@ impl VideoEncoder {
         loop {
             let mut p = Packet::empty();
             match self.enc.receive_packet(&mut p) {
-                Ok(()) => out(p),
+                Ok(()) => {
+                    // One frame in the 1/fps time base; the muxer needs it.
+                    if p.duration() <= 0 {
+                        p.set_duration(1);
+                    }
+                    match &mut self.level_fix {
+                        None => out(p),
+                        Some(b) => b.filter(p, out)?,
+                    }
+                }
                 Err(ffmpeg::Error::Other { errno: ffi::EAGAIN }) | Err(ffmpeg::Error::Eof) => {
                     return Ok(());
                 }
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+}
+
+/// libavcodec's bitstream-filter API; ffmpeg-sys-next does not bind bsf.h.
+/// Layout of `AVBSFContext` as in FFmpeg 7.1 `libavcodec/bsf.h` (public
+/// fields, unchanged since FFmpeg 4.0).
+mod bsf {
+    use super::ffi::{AVClass, AVCodecParameters, AVPacket, AVRational};
+    use std::os::raw::{c_char, c_int, c_void};
+
+    #[repr(C)]
+    pub struct AVBSFContext {
+        pub av_class: *const AVClass,
+        pub filter: *const c_void,
+        pub priv_data: *mut c_void,
+        pub par_in: *mut AVCodecParameters,
+        pub par_out: *mut AVCodecParameters,
+        pub time_base_in: AVRational,
+        pub time_base_out: AVRational,
+    }
+
+    unsafe extern "C" {
+        pub fn av_bsf_list_parse_str(s: *const c_char, ctx: *mut *mut AVBSFContext) -> c_int;
+        pub fn av_bsf_init(ctx: *mut AVBSFContext) -> c_int;
+        pub fn av_bsf_send_packet(ctx: *mut AVBSFContext, pkt: *mut AVPacket) -> c_int;
+        pub fn av_bsf_receive_packet(ctx: *mut AVBSFContext, pkt: *mut AVPacket) -> c_int;
+        pub fn av_bsf_free(ctx: *mut *mut AVBSFContext);
+    }
+}
+
+/// `h264_metadata=level=4.1` bitstream filter.
+struct LevelFix(*mut bsf::AVBSFContext);
+
+// SAFETY: the context is owned exclusively and used from one thread at a time.
+unsafe impl Send for LevelFix {}
+
+impl LevelFix {
+    fn new(enc: &encoder::video::Encoder) -> anyhow::Result<Self> {
+        let spec = CString::new("h264_metadata=level=4.1")?;
+        // SAFETY: standard av_bsf_* lifecycle; every pointer is checked, and
+        // the context is freed by Drop (also when init fails).
+        unsafe {
+            let mut ctx = ptr::null_mut();
+            if bsf::av_bsf_list_parse_str(spec.as_ptr(), &mut ctx) < 0 || ctx.is_null() {
+                bail!("bitstream filter h264_metadata not available");
+            }
+            let me = LevelFix(ctx);
+            if ffi::avcodec_parameters_from_context((*ctx).par_in, enc.as_ptr()) < 0 {
+                bail!("avcodec_parameters_from_context failed");
+            }
+            (*ctx).time_base_in = (*enc.as_ptr()).time_base;
+            if bsf::av_bsf_init(ctx) < 0 {
+                bail!("h264_metadata: init failed");
+            }
+            Ok(me)
+        }
+    }
+
+    fn filter(&mut self, mut p: Packet, out: &mut impl FnMut(Packet)) -> anyhow::Result<()> {
+        use ffmpeg::packet::Mut as _;
+        // SAFETY: self.0 is an initialised bsf; the packet pointers are valid
+        // and av_bsf_send_packet takes ownership of p's data (leaving it blank).
+        unsafe {
+            let r = bsf::av_bsf_send_packet(self.0, p.as_mut_ptr());
+            if r < 0 {
+                return Err(ffmpeg::Error::from(r).into());
+            }
+            loop {
+                let mut q = Packet::empty();
+                let r = bsf::av_bsf_receive_packet(self.0, q.as_mut_ptr());
+                if r == ffi::AVERROR(ffi::EAGAIN) || r == ffi::AVERROR_EOF {
+                    return Ok(());
+                }
+                if r < 0 {
+                    return Err(ffmpeg::Error::from(r).into());
+                }
+                out(q);
+            }
+        }
+    }
+}
+
+impl Drop for LevelFix {
+    fn drop(&mut self) {
+        // SAFETY: self.0 came from av_bsf_alloc and is freed once here.
+        unsafe { bsf::av_bsf_free(&mut self.0) }
     }
 }
 

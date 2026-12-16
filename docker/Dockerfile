@@ -83,7 +83,7 @@ RUN cargo build --release --locked && strip target/release/aesthete
 #           runtime (NVIDIA_DRIVER_CAPABILITIES=video,compute); none are shipped.
 FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libva2 libva-drm2 libva-x11-2 libva-wayland2 libdrm2 \
+        libva2 libva-drm2 libdrm2 \
         intel-media-va-driver mesa-va-drivers \
         libdav1d6 libwebp7 libwebpmux3 libwebpdemux2 libfreetype6 libharfbuzz0b \
         fonts-dejavu-core \

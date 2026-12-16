@@ -27,6 +27,8 @@ fn main() -> anyhow::Result<()> {
     let config = Config::parse_from(std::env::args_os())?;
     log::info!("config: {config:?}");
     ffmpeg_next::init()?;
+    // libav is chatty at INFO (a line per segment); keep warnings and errors.
+    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Warning);
     // SAFETY: av_version_info returns a pointer to a static NUL-terminated string.
     let version = unsafe { CStr::from_ptr(ffmpeg_next::ffi::av_version_info()) }.to_string_lossy();
     log::info!("FFmpeg {}", version.trim_start_matches('n'));

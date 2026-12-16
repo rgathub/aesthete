@@ -10,6 +10,11 @@ services:
       target: runtime
     image: aesthete:latest
     restart: unless-stopped
+    logging:                         # bounded logs for unattended use
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
     ports:
       - "8080:8080"
     volumes:
