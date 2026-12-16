@@ -8,8 +8,8 @@ use std::ffi::CStr;
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
-use ffmpeg_next as ffmpeg;
 use ffmpeg::{ChannelLayout, Rational, codec, filter, format, frame, media};
+use ffmpeg_next as ffmpeg;
 
 use crate::config::Config;
 use crate::scanner::{Item, Kind};
@@ -27,6 +27,7 @@ pub enum Chunk {
 
 pub trait Source {
     fn next(&mut self) -> anyhow::Result<Option<Chunk>>;
+    #[allow(dead_code)] // read by tests; captions take the size from the item
     fn source_size(&self) -> Option<(u32, u32)>;
 }
 
@@ -40,9 +41,8 @@ pub fn open(
 ) -> anyhow::Result<Box<dyn Source>> {
     ffmpeg::init()?;
     let res: anyhow::Result<Box<dyn Source>> = match item.kind {
-        Kind::Picture => {
-            PictureSource::open(&item.path, cfg, caption, MAX_PICTURE_BYTES).map(|s| Box::new(s) as _)
-        }
+        Kind::Picture => PictureSource::open(&item.path, cfg, caption, MAX_PICTURE_BYTES)
+            .map(|s| Box::new(s) as _),
         Kind::Video => VideoSource::open(&item.path, cfg, caption).map(|s| Box::new(s) as _),
     };
     res.with_context(|| format!("opening {}", item.path.display()))
@@ -61,7 +61,11 @@ pub fn placeholder(cfg: &Config, text: &str, secs: u32) -> Box<dyn Source> {
 // ---------------------------------------------------------------- audio
 
 fn silence(n: usize) -> frame::Audio {
-    let mut a = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), n, ChannelLayout::STEREO);
+    let mut a = frame::Audio::new(
+        format::Sample::F32(format::sample::Type::Planar),
+        n,
+        ChannelLayout::STEREO,
+    );
     a.set_rate(RATE as u32);
     for c in 0..2 {
         a.plane_mut::<f32>(c)[..n].fill(0.0);
@@ -80,7 +84,11 @@ struct AudioGate {
 
 impl AudioGate {
     fn new(fps: u32) -> Self {
-        AudioGate { fps: fps as usize, pending: VecDeque::new(), emitted: 0 }
+        AudioGate {
+            fps: fps as usize,
+            pending: VecDeque::new(),
+            emitted: 0,
+        }
     }
 
     /// Chunks to emit after `frames` video frames. With `real_audio_done`
@@ -164,7 +172,14 @@ impl Orientation {
         let mut theta = -rot.round();
         theta -= 360.0 * (theta / 360.0 + 0.9 / 360.0).floor();
         let (filters, swaps) = if (theta - 90.0).abs() < 1.0 {
-            (if m[3] > 0 { "transpose=cclock_flip" } else { "transpose=clock" }, true)
+            (
+                if m[3] > 0 {
+                    "transpose=cclock_flip"
+                } else {
+                    "transpose=clock"
+                },
+                true,
+            )
         } else if (theta - 180.0).abs() < 1.0 {
             match (m[0] < 0, m[4] < 0) {
                 (true, true) => ("hflip,vflip", false),
@@ -173,7 +188,14 @@ impl Orientation {
                 (false, false) => ("", false),
             }
         } else if (theta - 270.0).abs() < 1.0 {
-            (if m[3] < 0 { "transpose=clock_flip" } else { "transpose=cclock" }, true)
+            (
+                if m[3] < 0 {
+                    "transpose=clock_flip"
+                } else {
+                    "transpose=cclock"
+                },
+                true,
+            )
         } else if theta.abs() < 1.0 && m[4] < 0 {
             ("vflip", false)
         } else {
@@ -199,7 +221,8 @@ fn matrix_from_bytes(b: &[u8]) -> Option<[i32; 9]> {
 }
 
 fn frame_matrix(f: &frame::Video) -> Option<[i32; 9]> {
-    f.side_data(frame::side_data::Type::DisplayMatrix).and_then(|sd| matrix_from_bytes(sd.data()))
+    f.side_data(frame::side_data::Type::DisplayMatrix)
+        .and_then(|sd| matrix_from_bytes(sd.data()))
 }
 
 fn stream_matrix(st: &format::stream::Stream) -> Option<[i32; 9]> {
@@ -248,11 +271,19 @@ fn tiff_orientation(t: &[u8]) -> Option<u16> {
     };
     let u16_at = |o: usize| -> Option<u16> {
         let b = [*t.get(o)?, *t.get(o + 1)?];
-        Some(if be { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) })
+        Some(if be {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        })
     };
     let u32_at = |o: usize| -> Option<u32> {
         let b = [*t.get(o)?, *t.get(o + 1)?, *t.get(o + 2)?, *t.get(o + 3)?];
-        Some(if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+        Some(if be {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
     };
     let ifd = u32_at(4)? as usize;
     let n = u16_at(ifd)? as usize;
@@ -273,8 +304,16 @@ fn is_again(e: &ffmpeg::Error) -> bool {
 fn video_graph(f: &frame::Video, tb: Rational, chain: &str) -> anyhow::Result<filter::Graph> {
     let mut g = filter::Graph::new();
     let sar = f.aspect_ratio();
-    let sar = if sar.numerator() <= 0 || sar.denominator() <= 0 { Rational::new(1, 1) } else { sar };
-    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 { Rational::new(1, 25) } else { tb };
+    let sar = if sar.numerator() <= 0 || sar.denominator() <= 0 {
+        Rational::new(1, 1)
+    } else {
+        sar
+    };
+    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 {
+        Rational::new(1, 25)
+    } else {
+        tb
+    };
     let args = format!(
         "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}:colorspace={}:range={}",
         f.width(),
@@ -288,9 +327,20 @@ fn video_graph(f: &frame::Video, tb: Rational, chain: &str) -> anyhow::Result<fi
         unsafe { (*f.as_ptr()).colorspace as i32 },
         unsafe { (*f.as_ptr()).color_range as i32 }
     );
-    g.add(&filter::find("buffer").context("buffer filter")?, "in", &args)?;
-    g.add(&filter::find("buffersink").context("buffersink filter")?, "out", "")?;
-    g.output("in", 0)?.input("out", 0)?.parse(chain).with_context(|| format!("filter graph {chain}"))?;
+    g.add(
+        &filter::find("buffer").context("buffer filter")?,
+        "in",
+        &args,
+    )?;
+    g.add(
+        &filter::find("buffersink").context("buffersink filter")?,
+        "out",
+        "",
+    )?;
+    g.output("in", 0)?
+        .input("out", 0)?
+        .parse(chain)
+        .with_context(|| format!("filter graph {chain}"))?;
     g.validate()?;
     Ok(g)
 }
@@ -303,7 +353,9 @@ fn fit_chain(cfg: &Config, o: Orientation, fps: Option<f64>, caption: Option<&st
     if !o.filters.is_empty() {
         parts.push(o.filters.to_string());
     }
-    parts.push(format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2"));
+    parts.push(format!(
+        "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2"
+    ));
     parts.push("format=yuv420p".into());
     parts.push(format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"));
     parts.push("setsar=1".into());
@@ -316,7 +368,10 @@ fn fit_chain(cfg: &Config, o: Orientation, fps: Option<f64>, caption: Option<&st
     parts.join(",")
 }
 
-fn drain_video_sink(g: &mut filter::Graph, mut each: impl FnMut(frame::Video)) -> anyhow::Result<bool> {
+fn drain_video_sink(
+    g: &mut filter::Graph,
+    mut each: impl FnMut(frame::Video),
+) -> anyhow::Result<bool> {
     loop {
         let mut f = frame::Video::empty();
         match g.get("out").unwrap().sink().frame(&mut f) {
@@ -340,7 +395,11 @@ fn render_placeholder(cfg: &Config, text: &str) -> anyhow::Result<frame::Video> 
     ffmpeg::init()?;
     let mut f = black_frame(cfg.width, cfg.height);
     f.set_pts(Some(0));
-    let mut g = video_graph(&f, Rational::new(1, cfg.fps as i32), &drawtext_centred(cfg, text))?;
+    let mut g = video_graph(
+        &f,
+        Rational::new(1, cfg.fps as i32),
+        &drawtext_centred(cfg, text),
+    )?;
     g.get("in").unwrap().source().add(&f)?;
     g.get("in").unwrap().source().flush()?;
     let mut out = None;
@@ -365,14 +424,29 @@ struct FramesSource {
 }
 
 impl FramesSource {
-    fn new(frames: Vec<(frame::Video, f64)>, total: usize, fps: u32, size: Option<(u32, u32)>) -> Self {
+    fn new(
+        frames: Vec<(frame::Video, f64)>,
+        total: usize,
+        fps: u32,
+        size: Option<(u32, u32)>,
+    ) -> Self {
         let mut starts = Vec::with_capacity(frames.len());
         let mut t = 0.0;
         for (_, d) in &frames {
             starts.push(t);
             t += d;
         }
-        FramesSource { frames, starts, cycle: t, total, shown: 0, fps, gate: AudioGate::new(fps), out: VecDeque::new(), size }
+        FramesSource {
+            frames,
+            starts,
+            cycle: t,
+            total,
+            shown: 0,
+            fps,
+            gate: AudioGate::new(fps),
+            out: VecDeque::new(),
+            size,
+        }
     }
 
     fn frame_at(&self, i: usize) -> &frame::Video {
@@ -442,14 +516,21 @@ impl PictureSource {
         max_bytes: usize,
     ) -> anyhow::Result<FramesSource> {
         let mut ictx = format::input(&path)?;
-        let st = ictx.streams().best(media::Type::Video).context("no picture stream")?;
+        let st = ictx
+            .streams()
+            .best(media::Type::Video)
+            .context("no picture stream")?;
         let idx = st.index();
         let tb = st.time_base();
         let st_matrix = stream_matrix(&st);
-        let mut dec = codec::context::Context::from_parameters(st.parameters())?.decoder().video()?;
+        let mut dec = codec::context::Context::from_parameters(st.parameters())?
+            .decoder()
+            .video()?;
         let secs = |ts: i64| ts as f64 * tb.numerator() as f64 / tb.denominator().max(1) as f64;
         let delay = cfg.delay.as_secs_f64();
-        let frame_bytes = (cfg.width as usize * cfg.height as usize * 3).div_ceil(2).max(1);
+        let frame_bytes = (cfg.width as usize * cfg.height as usize * 3)
+            .div_ceil(2)
+            .max(1);
         let max_frames = (max_bytes / frame_bytes).max(1);
 
         let mut fitter: Option<Fitter> = None;
@@ -461,11 +542,11 @@ impl PictureSource {
         let mut full = false;
 
         let accept = |f: frame::Video,
-                          next_pts: Option<i64>,
-                          fitter: &mut Option<Fitter>,
-                          size: &mut Option<(u32, u32)>,
-                          frames: &mut Vec<(frame::Video, f64)>,
-                          covered: &mut f64|
+                      next_pts: Option<i64>,
+                      fitter: &mut Option<Fitter>,
+                      size: &mut Option<(u32, u32)>,
+                      frames: &mut Vec<(frame::Video, f64)>,
+                      covered: &mut f64|
          -> anyhow::Result<()> {
             if fitter.is_none() {
                 let orient = match frame_matrix(&f).or(st_matrix) {
@@ -479,7 +560,12 @@ impl PictureSource {
                 *size = Some(orient.display_size(f.width(), f.height()));
                 let text = caption(*size);
                 let chain = fit_chain(cfg, orient, None, text.as_deref());
-                *fitter = Some(Fitter { tb, chain, graph: None, n: 0 });
+                *fitter = Some(Fitter {
+                    tb,
+                    chain,
+                    graph: None,
+                    n: 0,
+                });
             }
             let pts = f.timestamp().or(f.pts());
             let d = match (pts, next_pts) {
@@ -498,11 +584,11 @@ impl PictureSource {
         };
 
         let handle = |f: frame::Video,
-                          pending: &mut Option<frame::Video>,
-                          fitter: &mut Option<Fitter>,
-                          size: &mut Option<(u32, u32)>,
-                          frames: &mut Vec<(frame::Video, f64)>,
-                          covered: &mut f64|
+                      pending: &mut Option<frame::Video>,
+                      fitter: &mut Option<Fitter>,
+                      size: &mut Option<(u32, u32)>,
+                      frames: &mut Vec<(frame::Video, f64)>,
+                      covered: &mut f64|
          -> anyhow::Result<bool> {
             if let Some(prev) = pending.take() {
                 let next = f.timestamp().or(f.pts());
@@ -521,7 +607,14 @@ impl PictureSource {
                 let mut f = frame::Video::empty();
                 match dec.receive_frame(&mut f) {
                     Ok(()) => {
-                        if handle(f, &mut pending, &mut fitter, &mut size, &mut frames, &mut covered)? {
+                        if handle(
+                            f,
+                            &mut pending,
+                            &mut fitter,
+                            &mut size,
+                            &mut frames,
+                            &mut covered,
+                        )? {
                             full = true;
                             break 'read;
                         }
@@ -537,7 +630,14 @@ impl PictureSource {
                 let mut f = frame::Video::empty();
                 match dec.receive_frame(&mut f) {
                     Ok(()) => {
-                        if handle(f, &mut pending, &mut fitter, &mut size, &mut frames, &mut covered)? {
+                        if handle(
+                            f,
+                            &mut pending,
+                            &mut fitter,
+                            &mut size,
+                            &mut frames,
+                            &mut covered,
+                        )? {
                             full = true;
                             break;
                         }
@@ -548,11 +648,22 @@ impl PictureSource {
             }
         }
         if !full && let Some(last) = pending.take() {
-            accept(last, None, &mut fitter, &mut size, &mut frames, &mut covered)?;
+            accept(
+                last,
+                None,
+                &mut fitter,
+                &mut size,
+                &mut frames,
+                &mut covered,
+            )?;
         }
         if frames.is_empty() {
             // A filter may hold the frame until EOF.
-            if let Some(Fitter { graph: Some((mut g, _)), .. }) = fitter {
+            if let Some(Fitter {
+                graph: Some((mut g, _)),
+                ..
+            }) = fitter
+            {
                 g.get("in").unwrap().source().flush()?;
                 drain_video_sink(&mut g, |o| frames.push((o, 0.0)))?;
             }
@@ -562,7 +673,11 @@ impl PictureSource {
         }
         if frames.len() > 1 {
             let known: Vec<f64> = frames.iter().map(|f| f.1).filter(|d| *d > 0.0).collect();
-            let mean = if known.is_empty() { 0.1 } else { known.iter().sum::<f64>() / known.len() as f64 };
+            let mean = if known.is_empty() {
+                0.1
+            } else {
+                known.iter().sum::<f64>() / known.len() as f64
+            };
             for f in frames.iter_mut().filter(|f| f.1 <= 0.0) {
                 f.1 = mean;
             }
@@ -605,25 +720,42 @@ impl VideoSource {
         caption: &dyn Fn(Option<(u32, u32)>) -> Option<String>,
     ) -> anyhow::Result<VideoSource> {
         let ictx = format::input(&path)?;
-        let vst = ictx.streams().best(media::Type::Video).context("no video stream")?;
+        let vst = ictx
+            .streams()
+            .best(media::Type::Video)
+            .context("no video stream")?;
         let v_idx = vst.index();
         let v_tb = vst.time_base();
         let st_matrix = stream_matrix(&vst);
-        let vdec = codec::context::Context::from_parameters(vst.parameters())?.decoder().video()?;
+        let vdec = codec::context::Context::from_parameters(vst.parameters())?
+            .decoder()
+            .video()?;
         let audio = match ictx.streams().best(media::Type::Audio) {
             Some(ast) => {
                 let idx = ast.index();
-                match codec::context::Context::from_parameters(ast.parameters()).and_then(|c| c.decoder().audio()) {
-                    Ok(dec) => Some(AudioIn { idx, tb: ast.time_base(), dec, graph: None }),
+                match codec::context::Context::from_parameters(ast.parameters())
+                    .and_then(|c| c.decoder().audio())
+                {
+                    Ok(dec) => Some(AudioIn {
+                        idx,
+                        tb: ast.time_base(),
+                        dec,
+                        graph: None,
+                    }),
                     Err(e) => {
-                        log::warn!("{}: audio not decodable ({e}); using silence", path.display());
+                        log::warn!(
+                            "{}: audio not decodable ({e}); using silence",
+                            path.display()
+                        );
                         None
                     }
                 }
             }
             None => None,
         };
-        let o = st_matrix.map(|m| Orientation::from_matrix(&m)).unwrap_or_default();
+        let o = st_matrix
+            .map(|m| Orientation::from_matrix(&m))
+            .unwrap_or_default();
         let size = (vdec.width() > 0).then(|| o.display_size(vdec.width(), vdec.height()));
         let text = caption(size);
         // Both fps and aresample align to the file start, keeping late or
@@ -653,7 +785,10 @@ impl VideoSource {
 
     fn filter_video(&mut self, mut f: frame::Video) -> anyhow::Result<()> {
         if self.vgraph.is_none() {
-            let o = frame_matrix(&f).or(self.st_matrix).map(|m| Orientation::from_matrix(&m)).unwrap_or_default();
+            let o = frame_matrix(&f)
+                .or(self.st_matrix)
+                .map(|m| Orientation::from_matrix(&m))
+                .unwrap_or_default();
             self.size = Some(o.display_size(f.width(), f.height()));
             let (cfg, cap) = &self.chain_cfg;
             let chain = fit_chain(cfg, o, Some(self.start), cap.as_deref());
@@ -661,7 +796,13 @@ impl VideoSource {
         }
         let ts = f.timestamp().or(f.pts());
         f.set_pts(ts);
-        self.vgraph.as_mut().unwrap().get("in").unwrap().source().add(&f)?;
+        self.vgraph
+            .as_mut()
+            .unwrap()
+            .get("in")
+            .unwrap()
+            .source()
+            .add(&f)?;
         self.pull_video()
     }
 
@@ -680,7 +821,9 @@ impl VideoSource {
     }
 
     fn filter_audio(&mut self, f: Option<&frame::Audio>) -> anyhow::Result<()> {
-        let Some(a) = self.audio.as_mut() else { return Ok(()) };
+        let Some(a) = self.audio.as_mut() else {
+            return Ok(());
+        };
         if a.graph.is_none() {
             let Some(f) = f else { return Ok(()) };
             a.graph = Some(audio_graph(f, a.tb, self.start)?);
@@ -733,7 +876,9 @@ impl VideoSource {
 
     fn receive_audio(&mut self) -> anyhow::Result<()> {
         loop {
-            let Some(a) = self.audio.as_mut() else { return Ok(()) };
+            let Some(a) = self.audio.as_mut() else {
+                return Ok(());
+            };
             let mut f = frame::Audio::empty();
             match a.dec.receive_frame(&mut f) {
                 Ok(()) => self.filter_audio(Some(&f))?,
@@ -754,7 +899,12 @@ impl VideoSource {
                     self.vdec.send_packet(&pkt).context("decoding video")?;
                     self.receive_video()?;
                 } else if self.audio.as_ref().is_some_and(|a| a.idx == s) {
-                    self.audio.as_mut().unwrap().dec.send_packet(&pkt).context("decoding audio")?;
+                    self.audio
+                        .as_mut()
+                        .unwrap()
+                        .dec
+                        .send_packet(&pkt)
+                        .context("decoding audio")?;
                     self.receive_audio()?;
                     self.gate.release(self.frames, false, &mut self.out);
                 }
@@ -789,13 +939,25 @@ impl VideoSource {
 }
 
 fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<filter::Graph> {
-    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 { Rational::new(1, f.rate() as i32) } else { tb };
+    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 {
+        Rational::new(1, f.rate() as i32)
+    } else {
+        tb
+    };
     let mut buf = [0 as std::ffi::c_char; 128];
     // SAFETY: ch_layout of a decoded frame is valid; buf is large enough and
     // NUL-terminated by av_channel_layout_describe.
     let layout = unsafe {
-        let r = ffmpeg::ffi::av_channel_layout_describe(&(*f.as_ptr()).ch_layout, buf.as_mut_ptr(), buf.len());
-        if r < 0 { format!("{}c", f.channels()) } else { CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
+        let r = ffmpeg::ffi::av_channel_layout_describe(
+            &(*f.as_ptr()).ch_layout,
+            buf.as_mut_ptr(),
+            buf.len(),
+        );
+        if r < 0 {
+            format!("{}c", f.channels())
+        } else {
+            CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+        }
     };
     let args = format!(
         "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
@@ -806,8 +968,16 @@ fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<fil
         layout
     );
     let mut g = filter::Graph::new();
-    g.add(&filter::find("abuffer").context("abuffer filter")?, "in", &args)?;
-    g.add(&filter::find("abuffersink").context("abuffersink filter")?, "out", "")?;
+    g.add(
+        &filter::find("abuffer").context("abuffer filter")?,
+        "in",
+        &args,
+    )?;
+    g.add(
+        &filter::find("abuffersink").context("abuffersink filter")?,
+        "out",
+        "",
+    )?;
     g.output("in", 0)?
         .input("out", 0)?
         .parse(&format!(
@@ -883,7 +1053,10 @@ mod tests {
     }
 
     fn item(path: &str, kind: Kind) -> Item {
-        Item { path: PathBuf::from(path), kind }
+        Item {
+            path: PathBuf::from(path),
+            kind,
+        }
     }
 
     struct Drained {
@@ -893,7 +1066,10 @@ mod tests {
 
     /// Drain a source, checking the per-chunk invariants of the contract.
     fn drain(mut s: Box<dyn Source>) -> anyhow::Result<Drained> {
-        let mut d = Drained { video: Vec::new(), audio_samples: 0 };
+        let mut d = Drained {
+            video: Vec::new(),
+            audio_samples: 0,
+        };
         while let Some(c) = s.next()? {
             match c {
                 Chunk::Video(f) => {
@@ -905,7 +1081,10 @@ mod tests {
                     assert_eq!(a.rate(), 48_000);
                     assert_eq!(a.channels(), 2);
                     assert_eq!(a.samples(), 1024);
-                    assert_eq!(a.format(), format::Sample::F32(format::sample::Type::Planar));
+                    assert_eq!(
+                        a.format(),
+                        format::Sample::F32(format::sample::Type::Planar)
+                    );
                     d.audio_samples += a.samples();
                 }
             }
@@ -928,9 +1107,23 @@ mod tests {
     fn portrait_video_is_pillarboxed() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "portrait.mp4");
-        ff(&["-f", "lavfi", "-i", "testsrc2=s=108x192:r=10:d=1", "-c:v", "mpeg4", "-q:v", "2", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=108x192:r=10:d=1",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "2",
+            &path,
+        ]);
         let d = drain(open(&item(&path, Kind::Video), &cfg(5), &|_| None).unwrap()).unwrap();
-        assert!((9..=11).contains(&d.video.len()), "frames: {}", d.video.len());
+        assert!(
+            (9..=11).contains(&d.video.len()),
+            "frames: {}",
+            d.video.len()
+        );
         let f = &d.video[d.video.len() / 2];
         // Side bars black (limited-range Y=16), the picture itself is not.
         for x in [2usize, 60, 260, 317] {
@@ -944,11 +1137,27 @@ mod tests {
     fn video_without_audio_gets_matching_silence() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "silent.mkv");
-        ff(&["-f", "lavfi", "-i", "testsrc2=s=160x90:r=25:d=2", "-c:v", "mpeg4", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=25:d=2",
+            "-c:v",
+            "mpeg4",
+            &path,
+        ]);
         let d = drain(open(&item(&path, Kind::Video), &cfg(5), &|_| None).unwrap()).unwrap();
-        assert!((19..=21).contains(&d.video.len()), "frames: {}", d.video.len());
+        assert!(
+            (19..=21).contains(&d.video.len()),
+            "frames: {}",
+            d.video.len()
+        );
         let want = d.video.len() * ONE_FRAME;
-        assert!(d.audio_samples.abs_diff(want) <= ONE_FRAME, "audio {} vs {want}", d.audio_samples);
+        assert!(
+            d.audio_samples.abs_diff(want) <= ONE_FRAME,
+            "audio {} vs {want}",
+            d.audio_samples
+        );
     }
 
     #[test]
@@ -956,13 +1165,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "av.mkv");
         ff(&[
-            "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-f", "lavfi", "-i",
-            "sine=f=440:r=44100:d=2", "-ac", "1", "-c:v", "mpeg4", "-c:a", "pcm_s16le", &path,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=44100:d=2",
+            "-ac",
+            "1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+            &path,
         ]);
         let d = drain(open(&item(&path, Kind::Video), &cfg(5), &|_| None).unwrap()).unwrap();
-        assert!((19..=21).contains(&d.video.len()), "frames: {}", d.video.len());
+        assert!(
+            (19..=21).contains(&d.video.len()),
+            "frames: {}",
+            d.video.len()
+        );
         let want = d.video.len() * ONE_FRAME;
-        assert!(d.audio_samples.abs_diff(want) <= ONE_FRAME, "audio {} vs {want}", d.audio_samples);
+        assert!(
+            d.audio_samples.abs_diff(want) <= ONE_FRAME,
+            "audio {} vs {want}",
+            d.audio_samples
+        );
     }
 
     /// Insert an EXIF APP1 segment carrying `orientation` right after SOI.
@@ -987,41 +1217,92 @@ mod tests {
         let raw = p(dir.path(), "raw.jpg");
         // Stored 64x32: red top-left quarter, green elsewhere.
         ff(&[
-            "-f", "lavfi", "-i", "color=green:s=64x32", "-vf",
-            "drawbox=x=0:y=0:w=32:h=16:color=red:t=fill", "-frames:v", "1", "-update", "1", &raw,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=green:s=64x32",
+            "-vf",
+            "drawbox=x=0:y=0:w=32:h=16:color=red:t=fill",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            &raw,
         ]);
         let rotated = p(dir.path(), "rotated.jpg");
-        std::fs::write(&rotated, add_exif_orientation(&std::fs::read(&raw).unwrap(), 6)).unwrap();
+        std::fs::write(
+            &rotated,
+            add_exif_orientation(&std::fs::read(&raw).unwrap(), 6),
+        )
+        .unwrap();
         let s = open(&item(&rotated, Kind::Picture), &cfg(1), &|_| None).unwrap();
         assert_eq!(s.source_size(), Some((32, 64)));
         let d = drain(s).unwrap();
         let f = &d.video[0];
         // Displayed 32x64 -> scaled 90x180 at x=115..205. Rotating 90 deg
         // clockwise moves the stored top-left (red) to the displayed top-right.
-        assert!(v_at(f, 190, 40) > 180, "top-right not red: V={}", v_at(f, 190, 40));
-        assert!(v_at(f, 130, 40) < 100, "top-left not green: V={}", v_at(f, 130, 40));
-        assert!(v_at(f, 190, 140) < 100, "bottom-right not green: V={}", v_at(f, 190, 140));
+        assert!(
+            v_at(f, 190, 40) > 180,
+            "top-right not red: V={}",
+            v_at(f, 190, 40)
+        );
+        assert!(
+            v_at(f, 130, 40) < 100,
+            "top-left not green: V={}",
+            v_at(f, 130, 40)
+        );
+        assert!(
+            v_at(f, 190, 140) < 100,
+            "bottom-right not green: V={}",
+            v_at(f, 190, 140)
+        );
     }
 
     #[test]
     fn picture_fills_delay_with_silence() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "still.png");
-        ff(&["-f", "lavfi", "-i", "testsrc2=s=200x100", "-frames:v", "1", "-update", "1", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=200x100",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            &path,
+        ]);
         let d = drain(open(&item(&path, Kind::Picture), &cfg(2), &|_| None).unwrap()).unwrap();
         assert_eq!(d.video.len(), 2 * FPS as usize);
-        assert!(d.audio_samples.abs_diff(2 * 48_000) <= ONE_FRAME, "audio {}", d.audio_samples);
+        assert!(
+            d.audio_samples.abs_diff(2 * 48_000) <= ONE_FRAME,
+            "audio {}",
+            d.audio_samples
+        );
     }
 
     #[test]
     fn gif_animation_loops_to_fill_delay() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "anim.gif");
-        ff(&["-f", "lavfi", "-i", "testsrc2=s=64x64:r=3", "-frames:v", "3", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x64:r=3",
+            "-frames:v",
+            "3",
+            &path,
+        ]);
         let d = drain(open(&item(&path, Kind::Picture), &cfg(2), &|_| None).unwrap()).unwrap();
         assert_eq!(d.video.len(), 2 * FPS as usize);
         // 3 fps animation at 10 fps output: frames 0 and 4 show different GIF frames.
-        assert_ne!(d.video[0].data(0), d.video[4].data(0), "animation not playing");
+        assert_ne!(
+            d.video[0].data(0),
+            d.video[4].data(0),
+            "animation not playing"
+        );
     }
 
     /// Drain until the end or the first error, keeping what came before.
@@ -1030,7 +1311,10 @@ mod tests {
         loop {
             match s.next() {
                 Ok(Some(Chunk::Video(f))) => {
-                    assert_eq!((f.width(), f.height(), f.format()), (W, H, format::Pixel::YUV420P));
+                    assert_eq!(
+                        (f.width(), f.height(), f.format()),
+                        (W, H, format::Pixel::YUV420P)
+                    );
                     n += 1;
                 }
                 Ok(Some(Chunk::Audio(a))) => assert_eq!(a.samples(), 1024),
@@ -1044,7 +1328,15 @@ mod tests {
     fn truncated_mp4_without_index_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "full.mp4");
-        ff(&["-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=2", "-c:v", "mpeg4", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=10:d=2",
+            "-c:v",
+            "mpeg4",
+            &path,
+        ]);
         let bytes = std::fs::read(&path).unwrap();
         let cut = p(dir.path(), "cut.mp4");
         std::fs::write(&cut, &bytes[..bytes.len() * 2 / 5]).unwrap();
@@ -1056,7 +1348,17 @@ mod tests {
     fn video_cut_mid_stream_fails_or_ends_after_good_frames() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "full.mkv");
-        ff(&["-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=4", "-c:v", "mpeg4", "-g", "5", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=10:d=4",
+            "-c:v",
+            "mpeg4",
+            "-g",
+            "5",
+            &path,
+        ]);
         let bytes = std::fs::read(&path).unwrap();
         // Keep the header and the first packets, then garbage, then cut.
         let keep = bytes.len() / 2;
@@ -1067,14 +1369,25 @@ mod tests {
         let (n, r) = drain_partial(open(&item(&path2, Kind::Video), &cfg(5), &|_| None).unwrap());
         assert!(n > 0, "no frames before the damage");
         // Either an error, or a clean end well short of the full 40 frames.
-        assert!(r.is_err() || n < 35, "damage not noticed: {n} frames, {r:?}");
+        assert!(
+            r.is_err() || n < 35,
+            "damage not noticed: {n} frames, {r:?}"
+        );
     }
 
     #[test]
     fn tiny_video_is_scaled_up() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "tiny.mkv");
-        ff(&["-f", "lavfi", "-i", "color=red:s=2x2:r=10:d=1", "-c:v", "ffv1", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=2x2:r=10:d=1",
+            "-c:v",
+            "ffv1",
+            &path,
+        ]);
         let s = open(&item(&path, Kind::Video), &cfg(5), &|_| None).unwrap();
         assert_eq!(s.source_size(), Some((2, 2)));
         let d = drain(s).unwrap();
@@ -1090,8 +1403,17 @@ mod tests {
         let raw = p(dir.path(), "raw.mp4");
         // Stored 64x32: left half red, right half green.
         ff(&[
-            "-f", "lavfi", "-i", "color=green:s=64x32:r=10:d=1", "-vf",
-            "drawbox=x=0:y=0:w=32:h=32:color=red:t=fill", "-c:v", "mpeg4", "-q:v", "2", &raw,
+            "-f",
+            "lavfi",
+            "-i",
+            "color=green:s=64x32:r=10:d=1",
+            "-vf",
+            "drawbox=x=0:y=0:w=32:h=32:color=red:t=fill",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "2",
+            &raw,
         ]);
         let rot = p(dir.path(), "rot.mp4");
         // display_rotation 90 = rotate 90 degrees counter-clockwise for display.
@@ -1101,8 +1423,16 @@ mod tests {
         let d = drain(s).unwrap();
         let f = &d.video[d.video.len() / 2];
         // Counter-clockwise: the stored left (red) ends up at the bottom.
-        assert!(v_at(f, 160, 150) > 180, "bottom not red: {}", v_at(f, 160, 150));
-        assert!(v_at(f, 160, 30) < 100, "top not green: {}", v_at(f, 160, 30));
+        assert!(
+            v_at(f, 160, 150) > 180,
+            "bottom not red: {}",
+            v_at(f, 160, 150)
+        );
+        assert!(
+            v_at(f, 160, 30) < 100,
+            "top not green: {}",
+            v_at(f, 160, 30)
+        );
     }
 
     #[test]
@@ -1111,11 +1441,24 @@ mod tests {
         let path = p(dir.path(), "vfr.mkv");
         // All of the first second, then every 3rd frame: irregular timestamps.
         ff(&[
-            "-f", "lavfi", "-i", "testsrc2=s=160x90:r=30:d=2", "-vf",
-            "select='lt(n\\,30)+not(mod(n\\,3))'", "-fps_mode", "vfr", "-c:v", "mpeg4", &path,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=30:d=2",
+            "-vf",
+            "select='lt(n\\,30)+not(mod(n\\,3))'",
+            "-fps_mode",
+            "vfr",
+            "-c:v",
+            "mpeg4",
+            &path,
         ]);
         let d = drain(open(&item(&path, Kind::Video), &cfg(5), &|_| None).unwrap()).unwrap();
-        assert!((18..=21).contains(&d.video.len()), "frames: {}", d.video.len());
+        assert!(
+            (18..=21).contains(&d.video.len()),
+            "frames: {}",
+            d.video.len()
+        );
         let want = d.video.len() * ONE_FRAME;
         assert!(d.audio_samples.abs_diff(want) <= ONE_FRAME);
     }
@@ -1126,8 +1469,20 @@ mod tests {
         let path = p(dir.path(), "late.mkv");
         // Audio starts 1 s into a 2 s video.
         ff(&[
-            "-f", "lavfi", "-i", "testsrc2=s=160x90:r=10:d=2", "-f", "lavfi", "-i",
-            "sine=f=440:r=48000:d=1", "-af", "adelay=1000:all=1", "-c:v", "mpeg4", "-c:a", "pcm_s16le",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x90:r=10:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=48000:d=1",
+            "-af",
+            "adelay=1000:all=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
             &path,
         ]);
         let mut s = open(&item(&path, Kind::Video), &cfg(5), &|_| None).unwrap();
@@ -1146,18 +1501,38 @@ mod tests {
     fn large_animation_memory_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "big.gif");
-        ff(&["-f", "lavfi", "-i", "testsrc2=s=640x360:r=10", "-frames:v", "40", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=10",
+            "-frames:v",
+            "40",
+            &path,
+        ]);
         let it = PathBuf::from(&path);
         // Delay bound: 1 s at 10 fps animation -> about 10 frames kept.
         let s = PictureSource::open(&it, &cfg(1), &|_| None, MAX_PICTURE_BYTES).unwrap();
-        assert!(s.frames.len() <= 11, "kept {} frames for a 1 s delay", s.frames.len());
+        assert!(
+            s.frames.len() <= 11,
+            "kept {} frames for a 1 s delay",
+            s.frames.len()
+        );
         // Byte bound: room for 5 output frames.
         let budget = 5 * (W * H * 3 / 2) as usize;
         let s = PictureSource::open(&it, &cfg(10), &|_| None, budget).unwrap();
         assert_eq!(s.frames.len(), 5);
-        assert!(s.frames.iter().all(|(f, _)| (f.width(), f.height()) == (W, H)));
+        assert!(
+            s.frames
+                .iter()
+                .all(|(f, _)| (f.width(), f.height()) == (W, H))
+        );
         let d = drain(Box::new(s)).unwrap();
-        assert_eq!(d.video.len(), 10 * FPS as usize, "kept frames not looped to fill the delay");
+        assert_eq!(
+            d.video.len(),
+            10 * FPS as usize,
+            "kept frames not looped to fill the delay"
+        );
     }
 
     #[test]
@@ -1181,7 +1556,17 @@ mod tests {
     fn caption_is_drawn_bottom_left() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "cap.png");
-        ff(&["-f", "lavfi", "-i", "color=gray:s=320x180", "-frames:v", "1", "-update", "1", &path]);
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=gray:s=320x180",
+            "-frames:v",
+            "1",
+            "-update",
+            "1",
+            &path,
+        ]);
         let it = item(&path, Kind::Picture);
         let plain = drain(open(&it, &cfg(1), &|_| None).unwrap()).unwrap();
         let nasty = "Hi: it's 100% %{pts} \\ [x],y;z 'q'".to_string();
@@ -1191,7 +1576,11 @@ mod tests {
             Some(nasty.clone())
         };
         let cap = drain(open(&it, &cfg(1), &cap_fn).unwrap()).unwrap();
-        assert_eq!(seen.get(), Some((320, 180)), "caption not given the source size");
+        assert_eq!(
+            seen.get(),
+            Some((320, 180)),
+            "caption not given the source size"
+        );
         let (bottom, top) = bottom_differs(&plain.video[0], &cap.video[0]);
         assert!(bottom, "caption not visible in bottom 10%");
         assert!(!top, "caption leaked into the top half");
@@ -1203,7 +1592,8 @@ mod tests {
         assert_eq!(d.video.len(), 2 * FPS as usize);
         assert!(d.audio_samples.abs_diff(2 * 48_000) <= ONE_FRAME);
         let f = &d.video[0];
-        let lit = (0..H as usize).flat_map(|y| (0..W as usize).map(move |x| (x, y)))
+        let lit = (0..H as usize)
+            .flat_map(|y| (0..W as usize).map(move |x| (x, y)))
             .filter(|&(x, y)| y_at(f, x, y) > 100)
             .count();
         assert!(lit > 50, "no text drawn");

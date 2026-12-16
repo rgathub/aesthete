@@ -5,8 +5,8 @@
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
-use ffmpeg_next as ffmpeg;
 use ffmpeg::{ChannelLayout, Dictionary, Packet, Rational, codec, encoder, format, frame};
+use ffmpeg_next as ffmpeg;
 
 use crate::config::Config;
 use crate::encoder::{Chosen, VideoEncoder};
@@ -47,7 +47,9 @@ impl Sink {
         }
 
         let aac = ffmpeg::encoder::find(codec::Id::AAC).context("AAC encoder missing")?;
-        let mut a = codec::context::Context::new_with_codec(aac).encoder().audio()?;
+        let mut a = codec::context::Context::new_with_codec(aac)
+            .encoder()
+            .audio()?;
         a.set_rate(SAMPLE_RATE as i32);
         a.set_channel_layout(ChannelLayout::STEREO);
         a.set_format(format::Sample::F32(format::sample::Type::Planar));
@@ -64,9 +66,15 @@ impl Sink {
         let mut opts = Dictionary::new();
         opts.set("hls_time", "2");
         opts.set("hls_list_size", "6");
-        opts.set("hls_flags", "delete_segments+independent_segments+temp_file");
+        opts.set(
+            "hls_flags",
+            "delete_segments+independent_segments+temp_file",
+        );
         opts.set("hls_segment_type", "mpegts");
-        opts.set("hls_segment_filename", &dir.join("live%d.ts").to_string_lossy());
+        opts.set(
+            "hls_segment_filename",
+            &dir.join("live%d.ts").to_string_lossy(),
+        );
         out.write_header_with(opts).context("writing HLS header")?;
 
         Ok(Sink {
@@ -87,10 +95,16 @@ impl Sink {
     /// Encode one yuv420p frame of the output size. Every `fps*2`-th frame
     /// is forced to an IDR so each 2 s segment starts with one.
     pub fn write_video(&mut self, f: &frame::Video) -> anyhow::Result<()> {
-        if f.format() != format::Pixel::YUV420P || (f.width(), f.height()) != (self.width, self.height) {
+        if f.format() != format::Pixel::YUV420P
+            || (f.width(), f.height()) != (self.width, self.height)
+        {
             bail!(
                 "sink expects yuv420p {}x{}, got {:?} {}x{}",
-                self.width, self.height, f.format(), f.width(), f.height()
+                self.width,
+                self.height,
+                f.format(),
+                f.width(),
+                f.height()
             );
         }
         let key = self.v_pts % self.gop == 0;
@@ -105,7 +119,11 @@ impl Sink {
     /// AAC frames are encoded as they become available.
     pub fn write_audio(&mut self, f: &frame::Audio) -> anyhow::Result<()> {
         if f.rate() != SAMPLE_RATE || f.channels() != 2 {
-            bail!("sink expects 48000 Hz stereo audio, got {} Hz x{}", f.rate(), f.channels());
+            bail!(
+                "sink expects 48000 Hz stereo audio, got {} Hz x{}",
+                f.rate(),
+                f.channels()
+            );
         }
         let n = f.samples();
         match f.format() {
@@ -130,7 +148,11 @@ impl Sink {
     }
 
     fn encode_audio_chunk(&mut self, n: usize) -> anyhow::Result<()> {
-        let mut af = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), n, ChannelLayout::STEREO);
+        let mut af = frame::Audio::new(
+            format::Sample::F32(format::sample::Type::Planar),
+            n,
+            ChannelLayout::STEREO,
+        );
         af.set_rate(SAMPLE_RATE);
         for c in 0..2 {
             let src: Vec<f32> = self.pending[c].drain(..n).collect();
@@ -151,7 +173,10 @@ impl Sink {
                     p.rescale_ts(self.a_tb, self.out.stream(1).unwrap().time_base());
                     p.write_interleaved(&mut self.out)?;
                 }
-                Err(ffmpeg::Error::Other { errno: ffmpeg::ffi::EAGAIN }) | Err(ffmpeg::Error::Eof) => return Ok(()),
+                Err(ffmpeg::Error::Other {
+                    errno: ffmpeg::ffi::EAGAIN,
+                })
+                | Err(ffmpeg::Error::Eof) => return Ok(()),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -202,7 +227,11 @@ mod tests {
     }
 
     fn silence(n: usize) -> frame::Audio {
-        let mut a = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), n, ChannelLayout::STEREO);
+        let mut a = frame::Audio::new(
+            format::Sample::F32(format::sample::Type::Planar),
+            n,
+            ChannelLayout::STEREO,
+        );
         a.set_rate(SAMPLE_RATE);
         for c in 0..2 {
             a.plane_mut::<f32>(c)[..n].fill(0.0);
@@ -235,7 +264,13 @@ mod tests {
             // SAFETY: reading plain fields of valid codec parameters.
             let (prof, w, h, rate, ch) = unsafe {
                 let p = &*p.as_ptr();
-                (p.profile, p.width, p.height, p.sample_rate, p.ch_layout.nb_channels)
+                (
+                    p.profile,
+                    p.width,
+                    p.height,
+                    p.sample_rate,
+                    p.ch_layout.nb_channels,
+                )
             };
             match p.id() {
                 codec::Id::H264 => {
@@ -266,7 +301,15 @@ mod tests {
     fn wrong_size_frame_is_rejected() {
         let c = cfg(&[("RESOLUTION", "320x240")]);
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Sink::open(dir.path(), &c, &Chosen { name: "libopenh264", device: None }).unwrap();
+        let mut s = Sink::open(
+            dir.path(),
+            &c,
+            &Chosen {
+                name: "libopenh264",
+                device: None,
+            },
+        )
+        .unwrap();
         let err = s.write_video(&grey_frame(64, 64)).unwrap_err().to_string();
         assert!(err.contains("320x240"), "{err}");
     }
@@ -277,7 +320,13 @@ mod tests {
             eprintln!("skipping auto half: GPU devices present");
         } else {
             let auto = encoder::choose(&cfg(&[("ENCODER", "auto")])).unwrap();
-            assert_eq!(auto, Chosen { name: "libopenh264", device: None });
+            assert_eq!(
+                auto,
+                Chosen {
+                    name: "libopenh264",
+                    device: None
+                }
+            );
         }
         let c = cfg(&[("ENCODER", "vaapi"), ("GPU", "/dev/dri/renderD999")]);
         assert_eq!(c.encoder, EncoderChoice::Vaapi);

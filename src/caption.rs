@@ -57,12 +57,18 @@ mod tests {
     use std::path::PathBuf;
 
     fn item(p: &str) -> Item {
-        Item { path: PathBuf::from(p), kind: Kind::Picture }
+        Item {
+            path: PathBuf::from(p),
+            kind: Kind::Picture,
+        }
     }
 
     #[test]
     fn position_count_and_name() {
-        assert_eq!(format_caption("%u/%l %n", &item("/m/a.jpg"), 3, 12, None), "3/12 a.jpg");
+        assert_eq!(
+            format_caption("%u/%l %n", &item("/m/a.jpg"), 3, 12, None),
+            "3/12 a.jpg"
+        );
     }
 
     #[test]
@@ -72,22 +78,34 @@ mod tests {
 
     #[test]
     fn size_known() {
-        assert_eq!(format_caption("%wx%h", &item("/m/a.jpg"), 1, 1, Some((640, 480))), "640x480");
+        assert_eq!(
+            format_caption("%wx%h", &item("/m/a.jpg"), 1, 1, Some((640, 480))),
+            "640x480"
+        );
     }
 
     #[test]
     fn path_code() {
-        assert_eq!(format_caption("%f", &item("/m/sub/a.jpg"), 1, 1, None), "/m/sub/a.jpg");
+        assert_eq!(
+            format_caption("%f", &item("/m/sub/a.jpg"), 1, 1, None),
+            "/m/sub/a.jpg"
+        );
     }
 
     #[test]
     fn literal_percent() {
-        assert_eq!(format_caption("100%%", &item("/m/a.jpg"), 1, 1, None), "100%");
+        assert_eq!(
+            format_caption("100%%", &item("/m/a.jpg"), 1, 1, None),
+            "100%"
+        );
     }
 
     #[test]
     fn unknown_code_kept_verbatim() {
-        assert_eq!(format_caption("%q %n", &item("/m/a.jpg"), 1, 1, None), "%q a.jpg");
+        assert_eq!(
+            format_caption("%q %n", &item("/m/a.jpg"), 1, 1, None),
+            "%q a.jpg"
+        );
     }
 
     #[test]
@@ -97,12 +115,18 @@ mod tests {
 
     #[test]
     fn percent_in_path_is_not_re_expanded() {
-        assert_eq!(format_caption("%f|%n", &item("/m/100%u%l.jpg"), 7, 9, None), "/m/100%u%l.jpg|100%u%l.jpg");
+        assert_eq!(
+            format_caption("%f|%n", &item("/m/100%u%l.jpg"), 7, 9, None),
+            "/m/100%u%l.jpg|100%u%l.jpg"
+        );
     }
 
     #[test]
     fn non_ascii_text_passes_through() {
-        assert_eq!(format_caption("é%n→", &item("/m/ü.jpg"), 1, 1, None), "éü.jpg→");
+        assert_eq!(
+            format_caption("é%n→", &item("/m/ü.jpg"), 1, 1, None),
+            "éü.jpg→"
+        );
     }
 
     #[test]

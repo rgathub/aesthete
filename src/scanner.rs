@@ -66,7 +66,10 @@ pub fn scan(cfg: &Config) -> Vec<Item> {
             continue;
         }
         if let Some(kind) = kind_of(entry.path()) {
-            items.push(Item { path: entry.into_path(), kind });
+            items.push(Item {
+                path: entry.into_path(),
+                kind,
+            });
         }
     }
     items
@@ -119,9 +122,9 @@ pub fn order(mut items: Vec<Item>, cfg: &Config, rng: &mut impl Rng) -> Vec<Item
         return items;
     }
     match cfg.sort {
-        SortMode::Name => items.sort_by(|a, b| {
-            natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy())
-        }),
+        SortMode::Name => {
+            items.sort_by(|a, b| natural_cmp(&a.path.to_string_lossy(), &b.path.to_string_lossy()))
+        }
         SortMode::Mtime => items.sort_by_cached_key(|i| {
             let m = std::fs::metadata(&i.path).and_then(|m| m.modified()).ok();
             (m, i.path.clone())
@@ -184,7 +187,10 @@ mod tests {
 
     fn items_named(list: &[&str]) -> Vec<Item> {
         list.iter()
-            .map(|n| Item { path: PathBuf::from(n), kind: Kind::Picture })
+            .map(|n| Item {
+                path: PathBuf::from(n),
+                kind: Kind::Picture,
+            })
             .collect()
     }
 
@@ -207,10 +213,17 @@ mod tests {
         touch(&d.path().join("old.3gp"));
         let mut items = scan(&cfg(d.path(), &[]));
         items.sort_by_key(|i| i.path.clone());
-        let got: Vec<_> = items.iter().map(|i| (i.path.file_name().unwrap().to_str().unwrap(), i.kind)).collect();
+        let got: Vec<_> = items
+            .iter()
+            .map(|i| (i.path.file_name().unwrap().to_str().unwrap(), i.kind))
+            .collect();
         assert_eq!(
             got,
-            vec![("IMG.JPG", Kind::Picture), ("clip.MP4", Kind::Video), ("old.3gp", Kind::Video)]
+            vec![
+                ("IMG.JPG", Kind::Picture),
+                ("clip.MP4", Kind::Video),
+                ("old.3gp", Kind::Video)
+            ]
         );
     }
 
@@ -236,8 +249,15 @@ mod tests {
     fn name_sort_is_natural() {
         let d = tempfile::tempdir().unwrap();
         let c = cfg(d.path(), &["--sort", "name"]);
-        let out = order(items_named(&["img10.jpg", "img2.jpg", "Img1.jpg", "img02.jpg"]), &c, &mut StdRng::seed_from_u64(1));
-        assert_eq!(names(&out), vec!["Img1.jpg", "img02.jpg", "img2.jpg", "img10.jpg"]);
+        let out = order(
+            items_named(&["img10.jpg", "img2.jpg", "Img1.jpg", "img02.jpg"]),
+            &c,
+            &mut StdRng::seed_from_u64(1),
+        );
+        assert_eq!(
+            names(&out),
+            vec!["Img1.jpg", "img02.jpg", "img2.jpg", "img10.jpg"]
+        );
     }
 
     #[test]

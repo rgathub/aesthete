@@ -6,9 +6,9 @@ use std::path::Path;
 use std::ptr;
 
 use anyhow::{Context as _, anyhow, bail};
-use ffmpeg_next as ffmpeg;
 use ffmpeg::ffi;
 use ffmpeg::{Dictionary, Packet, Rational, codec, encoder, filter, format, frame};
+use ffmpeg_next as ffmpeg;
 
 use crate::config::{Config, EncoderChoice};
 
@@ -40,7 +40,9 @@ pub fn choose(cfg: &Config) -> anyhow::Result<Chosen> {
                     Err(e) => last = Some(e),
                 }
             }
-            Err(last.unwrap_or_else(|| anyhow!("ENCODER=vaapi: no VA-API render node found in /dev/dri")))
+            Err(last.unwrap_or_else(|| {
+                anyhow!("ENCODER=vaapi: no VA-API render node found in /dev/dri")
+            }))
         }
         EncoderChoice::Nvenc => try_candidate(nvenc_candidate(cfg)?, cfg),
         EncoderChoice::Auto => {
@@ -66,7 +68,10 @@ pub fn choose(cfg: &Config) -> anyhow::Result<Chosen> {
 }
 
 fn software() -> Chosen {
-    Chosen { name: SOFTWARE, device: None }
+    Chosen {
+        name: SOFTWARE,
+        device: None,
+    }
 }
 
 fn describe(c: &Chosen) -> String {
@@ -95,7 +100,10 @@ fn nvenc_candidate(cfg: &Config) -> anyhow::Result<Chosen> {
         Some(g) => bail!("GPU={g} is not an NVENC index"),
         None => None,
     };
-    Ok(Chosen { name: NVENC, device })
+    Ok(Chosen {
+        name: NVENC,
+        device,
+    })
 }
 
 /// VA-API render nodes to try: `GPU` (an index N → renderD(128+N), or a path),
@@ -116,7 +124,9 @@ fn vaapi_candidates(cfg: &Config) -> anyhow::Result<Vec<Chosen>> {
                     rd.filter_map(|e| e.ok())
                         .map(|e| e.path())
                         .filter(|p| {
-                            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("renderD"))
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("renderD"))
                         })
                         .map(|p| p.to_string_lossy().into_owned())
                         .collect()
@@ -131,7 +141,13 @@ fn vaapi_candidates(cfg: &Config) -> anyhow::Result<Vec<Chosen>> {
             bail!("VA-API device {p} does not exist");
         }
     }
-    Ok(paths.into_iter().map(|p| Chosen { name: VAAPI, device: Some(p) }).collect())
+    Ok(paths
+        .into_iter()
+        .map(|p| Chosen {
+            name: VAAPI,
+            device: Some(p),
+        })
+        .collect())
 }
 
 /// Encode one grey frame at the output size and rate (so a device that
@@ -179,8 +195,11 @@ pub struct VideoEncoder {
 impl VideoEncoder {
     /// `global_header` is unused for MPEG-TS and kept false by callers today.
     pub fn open(c: &Chosen, w: u32, h: u32, fps: u32, global_header: bool) -> anyhow::Result<Self> {
-        let codec = encoder::find_by_name(c.name).ok_or_else(|| anyhow!("{} not available", c.name))?;
-        let mut ctx = codec::context::Context::new_with_codec(codec).encoder().video()?;
+        let codec =
+            encoder::find_by_name(c.name).ok_or_else(|| anyhow!("{} not available", c.name))?;
+        let mut ctx = codec::context::Context::new_with_codec(codec)
+            .encoder()
+            .video()?;
         ctx.set_width(w);
         ctx.set_height(h);
         ctx.set_time_base(Rational::new(1, fps as i32));
@@ -188,7 +207,14 @@ impl VideoEncoder {
         ctx.set_gop(fps * 2);
         ctx.set_max_b_frames(0);
         ctx.set_bit_rate(6_000_000);
-        ctx.set_flags(codec::Flags::CLOSED_GOP | if global_header { codec::Flags::GLOBAL_HEADER } else { codec::Flags::empty() });
+        ctx.set_flags(
+            codec::Flags::CLOSED_GOP
+                | if global_header {
+                    codec::Flags::GLOBAL_HEADER
+                } else {
+                    codec::Flags::empty()
+                },
+        );
         // SAFETY: ctx is a valid, not yet opened codec context.
         unsafe {
             let p = ctx.as_mut_ptr();
@@ -230,8 +256,14 @@ impl VideoEncoder {
                 opts.set("bf", "0");
             }
         }
-        let enc = ctx.open_with(opts).with_context(|| format!("opening {}", describe(c)))?;
-        Ok(VideoEncoder { enc, upload, _hw: hw })
+        let enc = ctx
+            .open_with(opts)
+            .with_context(|| format!("opening {}", describe(c)))?;
+        Ok(VideoEncoder {
+            enc,
+            upload,
+            _hw: hw,
+        })
     }
 
     pub fn time_base(&self) -> Rational {
@@ -244,10 +276,20 @@ impl VideoEncoder {
 
     /// Encode `f` (yuv420p) at `pts` (in 1/fps), forcing an IDR if `key`.
     /// Every produced packet goes to `out`.
-    pub fn encode(&mut self, f: &frame::Video, pts: i64, key: bool, mut out: impl FnMut(Packet)) -> anyhow::Result<()> {
+    pub fn encode(
+        &mut self,
+        f: &frame::Video,
+        pts: i64,
+        key: bool,
+        mut out: impl FnMut(Packet),
+    ) -> anyhow::Result<()> {
         let mut f = f.clone();
         f.set_pts(Some(pts));
-        f.set_kind(if key { ffmpeg::picture::Type::I } else { ffmpeg::picture::Type::None });
+        f.set_kind(if key {
+            ffmpeg::picture::Type::I
+        } else {
+            ffmpeg::picture::Type::None
+        });
         match &mut self.upload {
             None => self.enc.send_frame(&f)?,
             Some(g) => {
@@ -272,7 +314,9 @@ impl VideoEncoder {
             let mut p = Packet::empty();
             match self.enc.receive_packet(&mut p) {
                 Ok(()) => out(p),
-                Err(ffmpeg::Error::Other { errno: ffi::EAGAIN }) | Err(ffmpeg::Error::Eof) => return Ok(()),
+                Err(ffmpeg::Error::Other { errno: ffi::EAGAIN }) | Err(ffmpeg::Error::Eof) => {
+                    return Ok(());
+                }
                 Err(e) => return Err(e.into()),
             }
         }
@@ -297,19 +341,32 @@ fn create_vaapi_device(dev: &str) -> anyhow::Result<HwDevice> {
         )
     };
     if ret < 0 {
-        bail!("cannot open VA-API device {dev}: {}", ffmpeg::Error::from(ret));
+        bail!(
+            "cannot open VA-API device {dev}: {}",
+            ffmpeg::Error::from(ret)
+        );
     }
     Ok(HwDevice(r))
 }
 
 /// `buffer → format=nv12,hwupload → buffersink`; returns the graph and the
 /// sink's hw frames context (borrowed from the graph).
-fn build_upload(dev: &HwDevice, w: u32, h: u32, fps: u32) -> anyhow::Result<(filter::Graph, *mut ffi::AVBufferRef)> {
+fn build_upload(
+    dev: &HwDevice,
+    w: u32,
+    h: u32,
+    fps: u32,
+) -> anyhow::Result<(filter::Graph, *mut ffi::AVBufferRef)> {
     let mut g = filter::Graph::new();
-    let args = format!("video_size={w}x{h}:pix_fmt={}:time_base=1/{fps}:pixel_aspect=1/1", ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32);
+    let args = format!(
+        "video_size={w}x{h}:pix_fmt={}:time_base=1/{fps}:pixel_aspect=1/1",
+        ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32
+    );
     g.add(&filter::find("buffer").unwrap(), "in", &args)?;
     g.add(&filter::find("buffersink").unwrap(), "out", "")?;
-    g.output("in", 0)?.input("out", 0)?.parse("format=nv12,hwupload")?;
+    g.output("in", 0)?
+        .input("out", 0)?
+        .parse("format=nv12,hwupload")?;
     // SAFETY: iterate the graph's own filter array; each hwupload context gets
     // its own reference to the device (freed with the graph).
     unsafe {
@@ -324,7 +381,8 @@ fn build_upload(dev: &HwDevice, w: u32, h: u32, fps: u32) -> anyhow::Result<(fil
     }
     g.validate()?;
     // SAFETY: "out" is a configured buffersink; the returned ref is borrowed.
-    let frames = unsafe { ffi::av_buffersink_get_hw_frames_ctx(g.get("out").unwrap().as_mut_ptr()) };
+    let frames =
+        unsafe { ffi::av_buffersink_get_hw_frames_ctx(g.get("out").unwrap().as_mut_ptr()) };
     if frames.is_null() {
         bail!("hwupload produced no hardware frames context");
     }

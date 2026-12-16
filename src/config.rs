@@ -92,7 +92,9 @@ fn parse_resolution(s: &str) -> Result<(u32, u32), String> {
         return Err(bad());
     }
     if w % 2 != 0 || h % 2 != 0 {
-        return Err(format!("width and height must be even for yuv420p, got {w}x{h}"));
+        return Err(format!(
+            "width and height must be even for yuv420p, got {w}x{h}"
+        ));
     }
     Ok((w, h))
 }
@@ -103,7 +105,13 @@ impl Config {
         I: IntoIterator,
         I::Item: Into<std::ffi::OsString> + Clone,
     {
-        let a = Args::try_parse_from(args).map_err(|e| anyhow::anyhow!("{}", e.render()))?;
+        let a = Args::try_parse_from(args).map_err(|e| {
+            use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
+            if matches!(e.kind(), DisplayHelp | DisplayVersion) {
+                e.exit(); // prints to stdout, exit code 0
+            }
+            anyhow::anyhow!("{}", e.render())
+        })?;
         Ok(Config {
             media: a.media,
             delay: Duration::from_secs(a.delay),
@@ -129,8 +137,17 @@ pub(crate) mod test_support {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
     const VARS: [&str; 11] = [
-        "MEDIA", "DELAY", "SHUFFLE", "RECURSIVE", "SORT", "ENCODER", "GPU", "RESOLUTION", "FPS",
-        "CAPTION", "PORT",
+        "MEDIA",
+        "DELAY",
+        "SHUFFLE",
+        "RECURSIVE",
+        "SORT",
+        "ENCODER",
+        "GPU",
+        "RESOLUTION",
+        "FPS",
+        "CAPTION",
+        "PORT",
     ];
 
     /// Holds the global env lock and clears all aesthete variables on entry
@@ -176,8 +193,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::test_support::with_env;
+    use super::*;
 
     fn parse(args: &[&str]) -> anyhow::Result<Config> {
         let mut v = vec!["aesthete"];
@@ -240,8 +257,23 @@ mod tests {
     fn recursive_off_and_enums_from_flags() {
         let c = with_env(&[], || {
             parse(&[
-                "--recursive", "0", "--sort", "mtime", "--encoder", "nvenc", "--gpu", "1",
-                "--caption", "%n", "--port", "9000", "--fps", "25", "--media", "/x", "--delay",
+                "--recursive",
+                "0",
+                "--sort",
+                "mtime",
+                "--encoder",
+                "nvenc",
+                "--gpu",
+                "1",
+                "--caption",
+                "%n",
+                "--port",
+                "9000",
+                "--fps",
+                "25",
+                "--media",
+                "/x",
+                "--delay",
                 "3",
             ])
             .unwrap()
