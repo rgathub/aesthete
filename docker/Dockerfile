@@ -14,7 +14,8 @@
 #   nv-codec-headers  n12.2.72.0 (headers only, MIT)
 #   libva, dav1d, libwebp, freetype: Debian bookworm packages
 #     (libva-dev 2.17 MIT, libdav1d-dev 1.0 BSD-2, libwebp-dev 1.2.4 BSD-3,
-#      libfreetype-dev 2.12 FTL/GPLv2 dual - used under FTL). None is GPL-only,
+#      libfreetype-dev 2.12 FTL/GPLv2 dual - used under FTL, libharfbuzz-dev 6.0 MIT
+#      - drawtext needs both since FFmpeg 6.1). None is GPL-only,
 #     so distro packages are used for speed instead of building from source.
 
 ARG DEBIAN_IMAGE=debian:bookworm-slim
@@ -25,7 +26,7 @@ ARG OPENH264_VERSION=v2.4.1
 ARG NVCODEC_VERSION=n12.2.72.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates git build-essential pkg-config nasm meson ninja-build \
-        libva-dev libdav1d-dev libwebp-dev libfreetype-dev \
+        libva-dev libdav1d-dev libwebp-dev libfreetype-dev libharfbuzz-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 RUN git clone --depth 1 --branch ${NVCODEC_VERSION} https://github.com/FFmpeg/nv-codec-headers.git \
@@ -38,7 +39,7 @@ RUN git clone --depth 1 --branch ${FFMPEG_VERSION} https://git.ffmpeg.org/ffmpeg
         --prefix=/opt/ffmpeg \
         --enable-shared --disable-static \
         --enable-vaapi --enable-nvenc \
-        --enable-libopenh264 --enable-libdav1d --enable-libwebp --enable-libfreetype \
+        --enable-libopenh264 --enable-libdav1d --enable-libwebp --enable-libfreetype --enable-libharfbuzz \
         --disable-doc \
         --extra-ldflags=-Wl,-rpath,/opt/ffmpeg/lib \
     && make -j"$(nproc)" && make install \
@@ -52,11 +53,13 @@ RUN if ffmpeg -hide_banner -buildconf | grep -E 'enable-(gpl|nonfree)'; then \
     && enc="$(ffmpeg -hide_banner -encoders)" \
     && for e in h264_vaapi h264_nvenc libopenh264; do \
         echo "$enc" | grep -q " $e " || { echo "missing encoder $e" >&2; exit 1; }; \
-        echo "encoder ok: $e"; done
+        echo "encoder ok: $e"; done \
+    && ffmpeg -hide_banner -filters | grep -q " drawtext " \
+    || { echo "missing filter drawtext" >&2; exit 1; }
 
 FROM ffmpeg AS dev
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl clang libclang-dev \
+        curl clang libclang-dev fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/opt/ffmpeg/bin:$PATH
@@ -68,7 +71,7 @@ WORKDIR /src
 # Placeholder; later tasks copy the release binary and runtime libraries in.
 FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libva2 libva-drm2 libdav1d6 libwebp7 libwebpmux3 libfreetype6 \
+        libva2 libva-drm2 libdav1d6 libwebp7 libwebpmux3 libfreetype6 libharfbuzz0b fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ffmpeg /opt/ffmpeg/lib /opt/ffmpeg/lib
 ENV LD_LIBRARY_PATH=/opt/ffmpeg/lib
