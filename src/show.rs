@@ -1,13 +1,14 @@
 //! The show loop: scan, order, play each item into the sink paced to wall
 //! time, skip failures, rescan at the end of every pass.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ffmpeg_next::{ChannelLayout, format, frame};
 
 use crate::caption::format_caption;
-use crate::scanner::{order, scan};
+use crate::scanner::{Item, order, scan};
 use crate::sink::SAMPLE_RATE;
 use crate::source::{self, Chunk, Source, placeholder};
 
@@ -42,7 +43,9 @@ pub enum Event<'a> {
     /// An item played to its end.
     Played(&'a Path),
     /// An item failed to open or decode and was skipped.
-    Skipped(&'a Path),
+    /// An item failed to open or decode and was skipped; the text is the
+    /// logged reason (it names the path).
+    Skipped(&'a Path, String),
     /// The folder held nothing; a placeholder was shown.
     Placeholder,
     /// A full pass over the list ended; a rescan follows.
@@ -62,7 +65,20 @@ pub fn run_with(
     clock: &dyn Clock,
     observe: &mut dyn FnMut(Event) -> bool,
 ) -> anyhow::Result<Sink> {
-    let mut show = Show { cfg, sink, clock, start: clock.now(), video_frames: 0, audio_samples: 0 };
+    run_inner(cfg, sink, clock, observe, &source::open)
+}
+
+type Opener<'o> =
+    dyn Fn(&Item, &Config, &dyn Fn(Option<(u32, u32)>) -> Option<String>) -> anyhow::Result<Box<dyn Source>> + 'o;
+
+fn run_inner(
+    cfg: &Config,
+    sink: Sink,
+    clock: &dyn Clock,
+    observe: &mut dyn FnMut(Event) -> bool,
+    open: &Opener,
+) -> anyhow::Result<Sink> {
+    let mut show = Show::new(cfg, sink, clock);
     let mut rng = rand::rng();
     loop {
         let items = order(scan(cfg), cfg, &mut rng);
@@ -77,6 +93,7 @@ pub fn run_with(
             continue;
         }
         log::info!("starting a pass over {} items", items.len());
+        let pass_start = show.video_frames;
         let count = items.len();
         for (i, item) in items.iter().enumerate() {
             if !observe(Event::Start(&item.path)) {
@@ -85,14 +102,15 @@ pub fn run_with(
             let caption = |size: Option<(u32, u32)>| {
                 cfg.caption.as_deref().map(|fmt| format_caption(fmt, item, i + 1, count, size))
             };
-            let result = source::open(item, cfg, &caption).and_then(|mut src| show.play(src.as_mut()));
+            let result = open(item, cfg, &caption).and_then(|mut src| show.play(src.as_mut()));
             show.align_audio()?;
             let ev = match result {
                 Ok(()) => Event::Played(&item.path),
                 Err(e) if e.downcast_ref::<SinkFailed>().is_some() => return Err(e),
                 Err(e) => {
-                    log::warn!("skipping {}: {e:#}", item.path.display());
-                    Event::Skipped(&item.path)
+                    let msg = format!("skipping {}: {e:#}", item.path.display());
+                    log::warn!("{msg}");
+                    Event::Skipped(&item.path, msg)
                 }
             };
             if !observe(ev) {
@@ -102,6 +120,17 @@ pub fn run_with(
         if !observe(Event::PassEnd) {
             return Ok(show.sink);
         }
+        if show.video_frames == pass_start {
+            // Nothing played: keep the stream alive and pace the retry
+            // instead of rescanning in a hot loop.
+            log::warn!("no playable media in {}; retrying in {} s", cfg.media.display(), EMPTY_RESCAN_SECS);
+            if !observe(Event::Placeholder) {
+                return Ok(show.sink);
+            }
+            let mut src = placeholder(cfg, "No playable media", EMPTY_RESCAN_SECS);
+            show.play(src.as_mut())?;
+            show.align_audio()?;
+        }
     }
 }
 
@@ -109,6 +138,8 @@ const EMPTY_RESCAN_SECS: u32 = 60;
 /// One HLS segment: the output may run this far ahead of wall time.
 const SEGMENT: Duration = Duration::from_secs(2);
 const CHUNK: usize = 1024;
+/// About 1 s of 1024-sample chunks held while audio runs ahead.
+const MAX_QUEUED_CHUNKS: usize = 47;
 
 struct Show<'a> {
     cfg: &'a Config,
@@ -118,9 +149,27 @@ struct Show<'a> {
     /// Global counts across all items: these keep the stream continuous.
     video_frames: u64,
     audio_samples: u64,
+    /// Silence samples written (padding), for tests and logs.
+    silence_samples: u64,
+    /// Source audio that arrived ahead of its video, released as video
+    /// catches up.
+    queue: VecDeque<frame::Audio>,
 }
 
-impl Show<'_> {
+impl<'a> Show<'a> {
+    fn new(cfg: &'a Config, sink: Sink, clock: &'a dyn Clock) -> Self {
+        Show {
+            cfg,
+            sink,
+            clock,
+            start: clock.now(),
+            video_frames: 0,
+            audio_samples: 0,
+            silence_samples: 0,
+            queue: VecDeque::new(),
+        }
+    }
+
     /// Audio samples that cover the video written so far (rounded up).
     fn audio_needed(&self) -> u64 {
         (self.video_frames * SAMPLE_RATE as u64).div_ceil(self.cfg.fps as u64)
@@ -134,28 +183,56 @@ impl Show<'_> {
             match chunk {
                 Chunk::Video(f) => {
                     self.pace();
-                    // Keep audio within one chunk behind the video.
-                    while self.audio_samples + CHUNK as u64 <= self.audio_needed() {
+                    self.release_queued().map_err(fatal)?;
+                    // Pad only when there is no real audio waiting: keep
+                    // audio within one chunk behind the video.
+                    while self.queue.is_empty() && self.audio_samples + CHUNK as u64 <= self.audio_needed() {
                         self.write_silence().map_err(fatal)?;
                     }
                     self.sink.write_video(&f).map_err(fatal)?;
                     self.video_frames += 1;
                 }
                 Chunk::Audio(a) => {
-                    // Never let audio run more than one chunk ahead.
-                    if self.audio_samples >= self.audio_needed() + CHUNK as u64 {
-                        continue;
+                    if !self.queue.is_empty() || self.audio_samples >= self.audio_needed() + CHUNK as u64 {
+                        // Ahead of the video: hold it until video catches up.
+                        self.queue.push_back(a);
+                        if self.queue.len() > MAX_QUEUED_CHUNKS {
+                            self.queue.pop_front();
+                            log::warn!("audio more than 1 s ahead of video; dropping a chunk");
+                        }
+                    } else {
+                        self.write_source_audio(&a).map_err(fatal)?;
                     }
-                    self.sink.write_audio(&a).map_err(fatal)?;
-                    self.audio_samples += a.samples() as u64;
                 }
             }
         }
         Ok(())
     }
 
-    /// At an item boundary: pad silence so audio covers all video.
+    fn write_source_audio(&mut self, a: &frame::Audio) -> anyhow::Result<()> {
+        self.sink.write_audio(a)?;
+        self.audio_samples += a.samples() as u64;
+        Ok(())
+    }
+
+    /// Write queued audio while it stays within one chunk ahead of video.
+    fn release_queued(&mut self) -> anyhow::Result<()> {
+        while self.audio_samples < self.audio_needed() + CHUNK as u64 {
+            let Some(a) = self.queue.pop_front() else { break };
+            self.write_source_audio(&a)?;
+        }
+        Ok(())
+    }
+
+    /// At an item boundary: release held audio that still fits, drop the
+    /// rest (it belongs past the item's last frame), then pad silence so
+    /// audio covers all video.
     fn align_audio(&mut self) -> anyhow::Result<()> {
+        self.release_queued()?;
+        if !self.queue.is_empty() {
+            log::debug!("dropping {} audio chunks past the end of the item", self.queue.len());
+            self.queue.clear();
+        }
         while self.audio_samples < self.audio_needed() {
             self.write_silence()?;
         }
@@ -163,13 +240,9 @@ impl Show<'_> {
     }
 
     fn write_silence(&mut self) -> anyhow::Result<()> {
-        let mut a = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), CHUNK, ChannelLayout::STEREO);
-        a.set_rate(SAMPLE_RATE);
-        for c in 0..2 {
-            a.plane_mut::<f32>(c)[..CHUNK].fill(0.0);
-        }
-        self.sink.write_audio(&a)?;
+        self.sink.write_audio(&silence_chunk())?;
         self.audio_samples += CHUNK as u64;
+        self.silence_samples += CHUNK as u64;
         Ok(())
     }
 
@@ -185,6 +258,15 @@ impl Show<'_> {
             }
         }
     }
+}
+
+fn silence_chunk() -> frame::Audio {
+    let mut a = frame::Audio::new(format::Sample::F32(format::sample::Type::Planar), CHUNK, ChannelLayout::STEREO);
+    a.set_rate(SAMPLE_RATE);
+    for c in 0..2 {
+        a.plane_mut::<f32>(c)[..CHUNK].fill(0.0);
+    }
+    a
 }
 
 /// Marks sink failures so they are not mistaken for a bad item.
@@ -287,31 +369,40 @@ mod tests {
     struct Outcome {
         played: Vec<PathBuf>,
         skipped: Vec<PathBuf>,
+        messages: Vec<String>,
         keep: tempfile::TempDir,
         kept: BTreeSet<u32>,
     }
 
     /// Run the show until `stop` says so, recording events and keeping
     /// every segment.
-    fn run_show(
+    fn run_show(c: &Config, clock: &FakeClock, stop: impl FnMut(&Event, &Outcome) -> bool) -> Outcome {
+        run_show_with(c, clock, stop, &source::open)
+    }
+
+    fn run_show_with(
         c: &Config,
         clock: &FakeClock,
         mut stop: impl FnMut(&Event, &Outcome) -> bool,
+        open: &Opener,
     ) -> Outcome {
         let hls = tempfile::tempdir().unwrap();
         let keep = tempfile::tempdir().unwrap();
         let sink = Sink::open(hls.path(), c, &Chosen { name: "libopenh264", device: None }).unwrap();
-        let mut o = Outcome { played: vec![], skipped: vec![], keep, kept: BTreeSet::new() };
+        let mut o = Outcome { played: vec![], skipped: vec![], messages: vec![], keep, kept: BTreeSet::new() };
         let keep_path = o.keep.path().to_path_buf();
-        let sink = run_with(c, sink, clock, &mut |ev| {
+        let sink = run_inner(c, sink, clock, &mut |ev| {
             keep_segments(hls.path(), &keep_path, &mut o.kept);
             match &ev {
                 Event::Played(p) => o.played.push(p.to_path_buf()),
-                Event::Skipped(p) => o.skipped.push(p.to_path_buf()),
+                Event::Skipped(p, msg) => {
+                    o.skipped.push(p.to_path_buf());
+                    o.messages.push(msg.clone());
+                }
                 _ => {}
             }
             !stop(&ev, &o)
-        })
+        }, open)
         .unwrap();
         sink.finish().unwrap();
         keep_segments(hls.path(), &keep_path, &mut o.kept);
@@ -337,6 +428,37 @@ mod tests {
             out.push((v, a));
         }
         out
+    }
+
+    /// Video PTS step exactly 1/fps, audio gap-free, A/V within one AAC
+    /// chunk at every segment boundary. Returns the video frame count.
+    fn check_continuous(o: &Outcome, fps: u32) -> usize {
+    let segs = read_pts(&o);
+        let v_step = 90000 / fps as i64;
+        let a_step = 1024 * 90000 / 48000;
+        let (mut last_v, mut last_a) = (None::<i64>, None::<i64>);
+        let mut frames = 0;
+        for (i, (v, a)) in segs.iter().enumerate() {
+            for &p in v {
+                if let Some(l) = last_v {
+                    assert_eq!(p - l, v_step, "video PTS step in segment {i}");
+                }
+                last_v = Some(p);
+                frames += 1;
+            }
+            for &p in a {
+                if let Some(l) = last_a {
+                    assert_eq!(p - l, a_step, "audio PTS gap in segment {i}");
+                }
+                last_a = Some(p);
+            }
+            if i + 1 < segs.len() {
+                let v_end = last_v.unwrap() + v_step;
+                let a_end = last_a.unwrap() + a_step;
+                assert!((a_end - v_end).abs() <= a_step + 90, "A/V apart by {} ticks at segment {i}", a_end - v_end);
+            }
+        }
+        frames
     }
 
     #[test]
@@ -368,31 +490,7 @@ mod tests {
         let o = run_show(&c, &clock, |ev, _| matches!(ev, Event::PassEnd));
         assert_eq!(o.played.len(), 200, "skipped: {:?}", o.skipped);
 
-        let segs = read_pts(&o);
-        let v_step = 90000 / FPS as i64;
-        let a_step = 1024 * 90000 / 48000;
-        let (mut last_v, mut last_a) = (None::<i64>, None::<i64>);
-        let mut frames = 0;
-        for (i, (v, a)) in segs.iter().enumerate() {
-            for &p in v {
-                if let Some(l) = last_v {
-                    assert_eq!(p - l, v_step, "video PTS step in segment {i}");
-                }
-                last_v = Some(p);
-                frames += 1;
-            }
-            for &p in a {
-                if let Some(l) = last_a {
-                    assert_eq!(p - l, a_step, "audio PTS gap in segment {i}");
-                }
-                last_a = Some(p);
-            }
-            if i + 1 < segs.len() {
-                let v_end = last_v.unwrap() + v_step;
-                let a_end = last_a.unwrap() + a_step;
-                assert!((a_end - v_end).abs() < 4500, "A/V apart by {} ticks at segment {i}", a_end - v_end);
-            }
-        }
+        let frames = check_continuous(&o, FPS);
         assert_eq!(frames, 200 * FPS as usize);
 
         // Pacing: never more than one segment ahead of the clock.
@@ -411,6 +509,8 @@ mod tests {
         let o = run_show(&c, &FakeClock::new(), |ev, _| matches!(ev, Event::PassEnd));
         assert_eq!(o.played, [media.path().join("a.png"), media.path().join("c.png")]);
         assert_eq!(o.skipped, [media.path().join("b.jpg")]);
+        let b = media.path().join("b.jpg").display().to_string();
+        assert!(o.messages[0].starts_with(&format!("skipping {b}:")), "{:?}", o.messages);
     }
 
     #[test]
@@ -430,7 +530,8 @@ mod tests {
             matches!(ev, Event::PassEnd)
         });
         assert_eq!(o.played, [media.path().join("a.png"), media.path().join("c.png")]);
-        assert_eq!(o.skipped, [b]);
+        assert_eq!(o.skipped, [b.clone()]);
+        assert!(o.messages[0].contains(&*b.to_string_lossy()));
     }
 
     #[test]
@@ -452,5 +553,108 @@ mod tests {
         // the placeholder really took its 60 s of output.
         let el = clock.elapsed();
         assert!(el >= Duration::from_secs(58) && el <= Duration::from_secs(61), "{el:?}");
+    }
+
+    /// Yields `frames` grey frames, each followed by enough audio, then
+    /// fails (if `fail`) or ends. `audio_first` sends `audio_first` chunks
+    /// before any video.
+    struct FakeSource {
+        frames: usize,
+        audio_first: usize,
+        fail: bool,
+        sent_v: usize,
+        sent_a: usize,
+    }
+
+    impl Source for FakeSource {
+        fn next(&mut self) -> anyhow::Result<Option<Chunk>> {
+            if self.sent_a < self.audio_first {
+                self.sent_a += 1;
+                return Ok(Some(Chunk::Audio(silence_chunk())));
+            }
+            if self.sent_v < self.frames {
+                self.sent_v += 1;
+                return Ok(Some(Chunk::Video(crate::encoder::grey_frame(W, H))));
+            }
+            if self.fail {
+                anyhow::bail!("decode error mid-item");
+            }
+            Ok(None)
+        }
+        fn source_size(&self) -> Option<(u32, u32)> {
+            None
+        }
+    }
+
+    #[test]
+    fn mid_item_error_is_skipped_and_stream_continues() {
+        let media = tempfile::tempdir().unwrap();
+        for n in ["a", "b", "c"] {
+            png(&media.path().join(format!("{n}.png")));
+        }
+        let c = cfg(media.path());
+        let open = |item: &Item, cfg: &Config, cap: &dyn Fn(Option<(u32, u32)>) -> Option<String>| {
+            if item.path.ends_with("b.png") {
+                Ok(Box::new(FakeSource { frames: 5, audio_first: 0, fail: true, sent_v: 0, sent_a: 0 })
+                    as Box<dyn Source>)
+            } else {
+                source::open(item, cfg, cap)
+            }
+        };
+        let o = run_show_with(&c, &FakeClock::new(), |ev, _| matches!(ev, Event::PassEnd), &open);
+        assert_eq!(o.played, [media.path().join("a.png"), media.path().join("c.png")]);
+        assert_eq!(o.skipped, [media.path().join("b.png")]);
+        assert!(o.messages[0].contains("b.png") && o.messages[0].contains("mid-item"), "{:?}", o.messages);
+        assert_eq!(check_continuous(&o, FPS), 25);
+    }
+
+    #[test]
+    fn early_audio_is_kept_not_dropped() {
+        let media = tempfile::tempdir().unwrap();
+        let hls = tempfile::tempdir().unwrap();
+        let c = cfg(media.path());
+        let clock = FakeClock::new();
+        let sink = Sink::open(hls.path(), &c, &Chosen { name: "libopenh264", device: None }).unwrap();
+        let mut show = Show::new(&c, sink, &clock);
+        // 40 chunks (0.85 s) arrive before the 10 frames (1 s) they belong to.
+        let mut src = FakeSource { frames: 10, audio_first: 40, fail: false, sent_v: 0, sent_a: 0 };
+        show.play(&mut src).unwrap();
+        show.align_audio().unwrap();
+        assert_eq!(show.audio_samples - show.silence_samples, 40 * 1024, "source audio lost");
+        assert!(show.audio_samples >= 48_000 && show.audio_samples < 48_000 + 1024);
+        show.sink.finish().unwrap();
+    }
+
+    #[test]
+    fn all_items_failing_paces_retries_with_placeholder() {
+        let media = tempfile::tempdir().unwrap();
+        std::fs::write(media.path().join("x.jpg"), b"junk").unwrap();
+        std::fs::write(media.path().join("y.jpg"), b"junk").unwrap();
+        let c = cfg(media.path());
+        let clock = FakeClock::new();
+        let (mut opens, mut placeholders) = (0, 0);
+        run_show(&c, &clock, |ev, _| {
+            match ev {
+                Event::Start(_) => opens += 1,
+                Event::Placeholder => placeholders += 1,
+                _ => {}
+            }
+            assert!(opens <= 2 * (placeholders + 1), "busy loop: {opens} opens, {placeholders} placeholders");
+            clock.elapsed() >= Duration::from_secs(150)
+        });
+        assert!(placeholders >= 2, "{placeholders}");
+        let per_min = opens as f64 / (clock.elapsed().as_secs_f64() / 60.0);
+        assert!(per_min <= 2.5, "{opens} opens in {:?}", clock.elapsed());
+    }
+
+    #[test]
+    fn timestamps_continuous_at_25_fps() {
+        let media = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            png(&media.path().join(format!("p{i}.png")));
+        }
+        let c = Config { fps: 25, ..cfg(media.path()) };
+        let o = run_show(&c, &FakeClock::new(), |ev, _| matches!(ev, Event::PassEnd));
+        assert_eq!(check_continuous(&o, 25), 8 * 25);
     }
 }
