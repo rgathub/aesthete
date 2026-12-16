@@ -2,8 +2,8 @@
 //! Only exact routes are served; segment names must match `[A-Za-z0-9_-]+.ts`
 //! and are read from the HLS directory only.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -18,9 +18,17 @@ pub fn serve(dir: PathBuf, port: u16) -> anyhow::Result<JoinHandle<()>> {
     log::info!("HTTP server listening on port {port}");
     Ok(std::thread::spawn(move || {
         for request in server.incoming_requests() {
+            if INFLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
+                INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+                let _ = request.respond(Response::empty(StatusCode(503)));
+                continue;
+            }
             let dir = dir.clone();
             // One thread per request so a slow client cannot block the rest.
-            std::thread::spawn(move || handle(request, &dir));
+            std::thread::spawn(move || {
+                handle(request, &dir);
+                INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     }))
 }
@@ -42,6 +50,12 @@ fn is_segment_name(name: &str) -> bool {
     }
 }
 
+/// Cap on concurrently handled requests; tiny_http exposes no socket timeouts,
+/// so this bounds the threads a stalled client can pin.
+const MAX_INFLIGHT: usize = 128;
+
+static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
 fn handle(request: Request, dir: &Path) {
     let head = matches!(request.method(), Method::Head);
     if !head && !matches!(request.method(), Method::Get) {
@@ -52,14 +66,13 @@ fn handle(request: Request, dir: &Path) {
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("");
 
+    // tiny_http drops the body of HEAD responses but keeps Content-Length.
     let result = match path {
-        "/" => respond_bytes(request, head, "text/html; charset=utf-8", INDEX_HTML.as_bytes(), "no-cache"),
-        "/hls.min.js" => respond_bytes(request, head, "application/javascript", HLS_JS, "public, max-age=86400"),
-        "/live.m3u8" => respond_file(request, head, &dir.join("live.m3u8"), "application/vnd.apple.mpegurl"),
+        "/" => respond(request, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec(), "no-cache"),
+        "/hls.min.js" => respond_static(request, "application/javascript", HLS_JS),
+        "/live.m3u8" => respond_file(request, &dir.join("live.m3u8"), "application/vnd.apple.mpegurl"),
         p => match p.strip_prefix('/') {
-            Some(name) if is_segment_name(name) => {
-                respond_file(request, head, &dir.join(name), "video/mp2t")
-            }
+            Some(name) if is_segment_name(name) => respond_file(request, &dir.join(name), "video/mp2t"),
             _ => request.respond(Response::empty(StatusCode(404))),
         },
     };
@@ -68,36 +81,36 @@ fn handle(request: Request, dir: &Path) {
     }
 }
 
-fn respond_bytes(
-    request: Request,
-    head: bool,
-    ctype: &str,
-    body: &[u8],
-    cache: &str,
-) -> std::io::Result<()> {
-    let r = Response::from_data(if head { Vec::new() } else { body.to_vec() })
-        .with_header(header("Content-Type", ctype))
-        .with_header(header("Cache-Control", cache));
-    request.respond(r)
+fn respond(request: Request, ctype: &str, body: Vec<u8>, cache: &str) -> std::io::Result<()> {
+    request.respond(
+        Response::from_data(body)
+            .with_header(header("Content-Type", ctype))
+            .with_header(header("Cache-Control", cache)),
+    )
 }
 
-fn respond_file(request: Request, head: bool, path: &Path, ctype: &str) -> std::io::Result<()> {
-    let Ok(file) = File::open(path) else {
-        return request.respond(Response::empty(StatusCode(404)));
-    };
-    let len = file.metadata().ok().map(|m| m.len() as usize);
-    let r = if head {
-        Response::empty(StatusCode(200))
-            .with_header(header("Content-Type", ctype))
-            .with_header(header("Cache-Control", "no-cache"))
-    } else {
-        return request.respond(
-            Response::new(StatusCode(200), vec![], file, len, None)
-                .with_header(header("Content-Type", ctype))
-                .with_header(header("Cache-Control", "no-cache")),
-        );
-    };
-    request.respond(r)
+/// Serve a static slice without copying it per request.
+fn respond_static(request: Request, ctype: &str, body: &'static [u8]) -> std::io::Result<()> {
+    request.respond(
+        Response::new(
+            StatusCode(200),
+            vec![
+                header("Content-Type", ctype),
+                header("Cache-Control", "public, max-age=86400"),
+            ],
+            body,
+            Some(body.len()),
+            None,
+        ),
+    )
+}
+
+/// Read the file fully (the muxer may rewrite it) and respond with those bytes.
+fn respond_file(request: Request, path: &Path, ctype: &str) -> std::io::Result<()> {
+    match std::fs::read(path) {
+        Ok(data) => respond(request, ctype, data, "no-cache"),
+        Err(_) => request.respond(Response::empty(StatusCode(404))),
+    }
 }
 
 #[cfg(test)]
@@ -174,10 +187,25 @@ mod tests {
     }
 
     #[test]
+    fn playlist_content_length_matches_body() {
+        let (_d, p) = start();
+        let (_, h, body) = req(p, "GET", "/live.m3u8");
+        let cl: usize = h
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(cl, body.len());
+    }
+
+    #[test]
     fn head_has_no_body() {
         let (_d, p) = start();
-        let (st, _h, body) = req(p, "HEAD", "/live.m3u8");
+        let (st, h, body) = req(p, "HEAD", "/live.m3u8");
         assert!(st.contains("200"));
+        assert!(h.contains("content-length: 8"), "{h}");
         assert!(body.is_empty());
     }
 

@@ -47,6 +47,17 @@
   if (video.canPlayType('application/vnd.apple.mpegurl')) {
     video.src = SRC;
     video.addEventListener('error', reloadSoon);
+    var stallTimer = null;
+    function stalled() {
+      if (stallTimer === null) stallTimer = setTimeout(reloadSoon, 10000);
+    }
+    function recovered() {
+      if (stallTimer !== null) { clearTimeout(stallTimer); stallTimer = null; }
+    }
+    video.addEventListener('stalled', stalled);
+    video.addEventListener('waiting', stalled);
+    video.addEventListener('playing', recovered);
+    video.addEventListener('timeupdate', recovered);
     video.addEventListener('ended', reloadSoon);
     tryPlay();
   } else if (window.Hls && Hls.isSupported()) {
