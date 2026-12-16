@@ -168,6 +168,7 @@ impl Sink {
     }
 
     /// Flush encoders and write the playlist trailer.
+    #[allow(dead_code)] // used by tests; the server never stops cleanly
     pub fn finish(mut self) -> anyhow::Result<()> {
         let mut pkts = Vec::new();
         self.video.finish(|p| pkts.push(p))?;
