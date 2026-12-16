@@ -38,8 +38,10 @@ from fehrust (a Windows image viewer); fehrust is not changed.
 
 - Linux base image; GPU access through Docker (`/dev/dri` for Intel/AMD VA-API,
   NVIDIA container runtime for NVENC).
-- FFmpeg built LGPL only: no libx264/libx265; H.264 via VA-API, NVENC, or an LGPL software
-  encoder (OpenH264 or FFmpeg's built-in options).
+- The whole image is LGPL-clean, mpv included: mpv built with `-Dgpl=false` and FFmpeg without
+  `--enable-gpl` (no libx264/libx265). Distribution packages are GPL builds, so both are built
+  from source in the image (the same approach fehrust uses for its Windows libmpv). *(Builder-check
+  answer.)*
 - Media folder mounted read-only.
 - Must survive files that fail to decode, are deleted mid-show, or are huge.
 
@@ -71,15 +73,37 @@ browsers, poor on TVs and the Pi, much more code) were rejected.
 - Pictures shown for `DELAY` seconds (default 10); videos play to the end with sound.
 - Silent audio between videos so the stream never has gaps.
 - EXIF orientation honoured.
-- Optional caption line (file name and/or a format string like fehrust's `--info`), burned in.
+- Optional caption line, burned in, from a format string with fehrust's codes `%f` (path),
+  `%n` (name), `%u` (position), `%l` (count), `%w`/`%h` (size), `%%`. It is not a command, so
+  nothing runs per file. *(My call.)*
 - When the list ends it starts again (reshuffled if shuffling).
 - New, changed and deleted files are picked up on the next pass; files that fail to decode are
   logged and skipped.
 
 **Encoding**
+- Output profile: H.264 High, level 4.1, yuv420p, in MPEG-TS segments, so it plays on a
+  Raspberry Pi 3 or newer, Fire TV Stick, Google TV and smart-TV browsers. Audio AAC 48 kHz
+  stereo. Videos of other sizes or frame rates are scaled and padded to the output size and frame
+  rate. *(My call.)*
+- Software fallback is best-effort: OpenH264 built from source, at a lower bitrate. It must keep
+  1080p30 running on a modern CPU but is not the target. *(My call.)*
 - `ENCODER=auto|vaapi|nvenc|software`. Auto tries the hardware present and falls back to
   software; the choice is logged at start-up.
 - Encoded once for all screens.
+- "Hardware present" means a test encode succeeds at start-up; a device that is present but fails
+  that test falls back to the next option, and the reason is logged. *(My call.)*
+
+**Reliability** *(my call)*
+- A watchdog checks that segments keep being written; if none for 30 s, the process exits and
+  Docker's restart policy (`unless-stopped` in the example compose file) brings it back.
+- The image has a `HEALTHCHECK` on the playlist's freshness.
+- An empty or unreadable media folder shows a "No media found" slide and keeps the stream running,
+  rescanning every minute.
+
+**Formats** *(my call)*
+- Pictures: JPEG, PNG, GIF (animated GIFs animate), WebP, AVIF, HEIC; RAW where the bundled
+  libraries support it. Videos: whatever the bundled FFmpeg decodes (H.264, HEVC, VP9, AV1, MPEG-2
+  and so on). The README lists them.
 
 **Configuration**
 - Environment variables (and matching command-line options): `MEDIA` (default `/media`),
