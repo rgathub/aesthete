@@ -121,10 +121,11 @@ impl Config {
     }
 }
 
+/// Test support shared by every module whose tests touch the process
+/// environment or call [`Config::parse_from`] (which reads env vars).
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::Mutex;
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
     const VARS: [&str; 11] = [
@@ -132,26 +133,51 @@ mod tests {
         "CAPTION", "PORT",
     ];
 
-    /// Run `f` with exactly the given env vars set (all others cleared).
-    fn with_env<T>(set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: serialised by ENV_LOCK; every test touching config takes it.
+    /// Holds the global env lock and clears all aesthete variables on entry
+    /// and exit (also when the test panics).
+    struct EnvGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+    fn clear() {
+        // SAFETY: only called while ENV_LOCK is held.
         unsafe {
             for v in VARS {
                 std::env::remove_var(v);
             }
+        }
+    }
+
+    impl EnvGuard {
+        fn take() -> Self {
+            let g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            clear();
+            EnvGuard(g)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            clear();
+        }
+    }
+
+    /// Run `f` with exactly the given aesthete env vars set (all others
+    /// cleared), serialised against every other caller.
+    pub(crate) fn with_env<T>(set: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let _g = EnvGuard::take();
+        // SAFETY: serialised by ENV_LOCK, held by `_g`.
+        unsafe {
             for (k, v) in set {
                 std::env::set_var(k, v);
             }
         }
-        let r = f();
-        unsafe {
-            for v in VARS {
-                std::env::remove_var(v);
-            }
-        }
-        r
+        f()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::test_support::with_env;
 
     fn parse(args: &[&str]) -> anyhow::Result<Config> {
         let mut v = vec!["aesthete"];
