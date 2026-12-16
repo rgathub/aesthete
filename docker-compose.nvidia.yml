@@ -1,0 +1,28 @@
+# aesthete on an NVIDIA GPU (NVENC). Needs the NVIDIA driver and the
+# NVIDIA Container Toolkit on the host (on Unraid: the "Nvidia Driver" plugin).
+#   docker compose -f docker-compose.nvidia.yml up -d
+services:
+  aesthete:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: runtime
+    image: aesthete:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./media:/media:ro
+    tmpfs:
+      - /tmp/hls:mode=1777,size=64m
+    environment:
+      ENCODER: auto                  # or nvenc to require the GPU
+      # GPU: "0"                     # NVIDIA device index
+      NVIDIA_DRIVER_CAPABILITIES: video,compute
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [video, compute]

@@ -1,0 +1,35 @@
+# aesthete on Intel or AMD (VA-API), or CPU only.
+#   docker compose up -d      then open http://<host>:8080/
+# Without a GPU, remove the `devices:` and `group_add:` entries (or set
+# ENCODER=software); auto mode falls back to software on its own.
+services:
+  aesthete:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: runtime
+    image: aesthete:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./media:/media:ro            # your pictures and videos
+    tmpfs:
+      - /tmp/hls:mode=1777,size=64m  # live segments in RAM (writable by the non-root user)
+    devices:
+      - /dev/dri:/dev/dri            # Intel/AMD GPU render nodes
+    # If /dev/dri/renderD128 is owned by a group the image doesn't know,
+    # add its GID here (find it with: stat -c %g /dev/dri/renderD128).
+    # group_add:
+    #   - "105"
+    environment:
+      ENCODER: auto                  # auto | vaapi | nvenc | software
+      # GPU: /dev/dri/renderD128     # pick one render node
+      DELAY: "10"
+      SHUFFLE: "0"
+      RECURSIVE: "1"
+      SORT: name
+      RESOLUTION: 1920x1080
+      FPS: "30"
+      # CAPTION: "%n (%u/%l)"
+      TZ: Etc/UTC
