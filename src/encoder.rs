@@ -31,18 +31,18 @@ pub struct Chosen {
 pub fn choose(cfg: &Config) -> anyhow::Result<Chosen> {
     ffmpeg::init()?;
     match cfg.encoder {
-        EncoderChoice::Software => try_candidate(software()),
+        EncoderChoice::Software => try_candidate(software(), cfg),
         EncoderChoice::Vaapi => {
             let mut last = None;
             for c in vaapi_candidates(cfg)? {
-                match try_candidate(c) {
+                match try_candidate(c, cfg) {
                     Ok(c) => return Ok(c),
                     Err(e) => last = Some(e),
                 }
             }
             Err(last.unwrap_or_else(|| anyhow!("ENCODER=vaapi: no VA-API render node found in /dev/dri")))
         }
-        EncoderChoice::Nvenc => try_candidate(nvenc_candidate(cfg)?),
+        EncoderChoice::Nvenc => try_candidate(nvenc_candidate(cfg)?, cfg),
         EncoderChoice::Auto => {
             let mut cands = Vec::new();
             match nvenc_candidate(cfg) {
@@ -55,7 +55,7 @@ pub fn choose(cfg: &Config) -> anyhow::Result<Chosen> {
             }
             cands.push(software());
             for c in cands {
-                match try_candidate(c) {
+                match try_candidate(c, cfg) {
                     Ok(c) => return Ok(c),
                     Err(e) => log::warn!("encoder: {e:#}; trying next"),
                 }
@@ -76,9 +76,9 @@ fn describe(c: &Chosen) -> String {
     }
 }
 
-fn try_candidate(c: Chosen) -> anyhow::Result<Chosen> {
+fn try_candidate(c: Chosen, cfg: &Config) -> anyhow::Result<Chosen> {
     log::info!("encoder: found {}, test encoding", describe(&c));
-    test_encode(&c).with_context(|| format!("{} failed its test encode", describe(&c)))?;
+    test_encode(&c, cfg).with_context(|| format!("{} failed its test encode", describe(&c)))?;
     log::info!("encoder: using {}", describe(&c));
     Ok(c)
 }
@@ -134,10 +134,11 @@ fn vaapi_candidates(cfg: &Config) -> anyhow::Result<Vec<Chosen>> {
     Ok(paths.into_iter().map(|p| Chosen { name: VAAPI, device: Some(p) }).collect())
 }
 
-/// Encode one tiny grey frame and drain the encoder; writes no files.
-fn test_encode(c: &Chosen) -> anyhow::Result<()> {
-    let mut v = VideoEncoder::open(c, 64, 64, 30, false)?;
-    let f = grey_frame(64, 64);
+/// Encode one grey frame at the output size and rate (so a device that
+/// cannot handle that size fails here and falls back); writes no files.
+fn test_encode(c: &Chosen, cfg: &Config) -> anyhow::Result<()> {
+    let mut v = VideoEncoder::open(c, cfg.width, cfg.height, cfg.fps, false)?;
+    let f = grey_frame(cfg.width, cfg.height);
     let mut n = 0;
     v.encode(&f, 0, true, |_| n += 1)?;
     v.finish(|_| n += 1)?;
