@@ -5,15 +5,24 @@ mod scanner;
 mod server;
 mod show;
 mod sink;
-#[allow(dead_code)]
 mod source;
+mod watchdog;
 
 use std::ffi::CStr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use config::Config;
 
 fn main() -> anyhow::Result<()> {
+    // Docker HEALTHCHECK probe: healthy while the playlist is being rewritten.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--healthcheck")
+    {
+        let fresh = watchdog::is_fresh(&PathBuf::from(HLS_DIR).join("live.m3u8"), STALE_AFTER);
+        std::process::exit(if fresh { 0 } else { 1 });
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let config = Config::parse_from(std::env::args_os())?;
     log::info!("config: {config:?}");
@@ -26,8 +35,7 @@ fn main() -> anyhow::Result<()> {
     let dir = hls_dir()?;
     let sink = sink::Sink::open(&dir, &config, &enc)?;
     server::serve(dir.clone(), config.port)?;
-    // Hooks for later tasks: the HTTP server serves `dir`, the watchdog
-    // watches its newest segment.
+    watchdog::spawn(dir, STALE_AFTER);
     show::run(config, sink, show::RealClock)
 }
 
@@ -39,3 +47,7 @@ fn hls_dir() -> anyhow::Result<PathBuf> {
 }
 
 const HLS_DIR: &str = "/tmp/hls";
+
+/// No new segment (watchdog) or playlist update (healthcheck) for this long
+/// means the stream is stuck.
+const STALE_AFTER: Duration = Duration::from_secs(30);

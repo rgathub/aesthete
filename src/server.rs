@@ -26,8 +26,8 @@ pub fn serve(dir: PathBuf, port: u16) -> anyhow::Result<JoinHandle<()>> {
             let dir = dir.clone();
             // One thread per request so a slow client cannot block the rest.
             std::thread::spawn(move || {
+                let _slot = Slot; // released even if `handle` panics
                 handle(request, &dir);
-                INFLIGHT.fetch_sub(1, Ordering::SeqCst);
             });
         }
     }))
@@ -56,6 +56,15 @@ const MAX_INFLIGHT: usize = 128;
 
 static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// Releases one `INFLIGHT` slot when dropped.
+struct Slot;
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn handle(request: Request, dir: &Path) {
     let head = matches!(request.method(), Method::Head);
     if !head && !matches!(request.method(), Method::Get) {
@@ -68,11 +77,22 @@ fn handle(request: Request, dir: &Path) {
 
     // tiny_http drops the body of HEAD responses but keeps Content-Length.
     let result = match path {
-        "/" => respond(request, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec(), "no-cache"),
+        "/" => respond(
+            request,
+            "text/html; charset=utf-8",
+            INDEX_HTML.as_bytes().to_vec(),
+            "no-cache",
+        ),
         "/hls.min.js" => respond_static(request, "application/javascript", HLS_JS),
-        "/live.m3u8" => respond_file(request, &dir.join("live.m3u8"), "application/vnd.apple.mpegurl"),
+        "/live.m3u8" => respond_file(
+            request,
+            &dir.join("live.m3u8"),
+            "application/vnd.apple.mpegurl",
+        ),
         p => match p.strip_prefix('/') {
-            Some(name) if is_segment_name(name) => respond_file(request, &dir.join(name), "video/mp2t"),
+            Some(name) if is_segment_name(name) => {
+                respond_file(request, &dir.join(name), "video/mp2t")
+            }
             _ => request.respond(Response::empty(StatusCode(404))),
         },
     };
@@ -91,18 +111,16 @@ fn respond(request: Request, ctype: &str, body: Vec<u8>, cache: &str) -> std::io
 
 /// Serve a static slice without copying it per request.
 fn respond_static(request: Request, ctype: &str, body: &'static [u8]) -> std::io::Result<()> {
-    request.respond(
-        Response::new(
-            StatusCode(200),
-            vec![
-                header("Content-Type", ctype),
-                header("Cache-Control", "public, max-age=86400"),
-            ],
-            body,
-            Some(body.len()),
-            None,
-        ),
-    )
+    request.respond(Response::new(
+        StatusCode(200),
+        vec![
+            header("Content-Type", ctype),
+            header("Cache-Control", "public, max-age=86400"),
+        ],
+        body,
+        Some(body.len()),
+        None,
+    ))
 }
 
 /// Read the file fully (the muxer may rewrite it) and respond with those bytes.
@@ -120,7 +138,11 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     /// Send a raw request, return (status line, lowercase headers, body).
@@ -159,7 +181,10 @@ mod tests {
         let (_d, p) = start();
         let (st, h, body) = req(p, "GET", "/live.m3u8");
         assert!(st.contains("200"), "{st}");
-        assert!(h.contains("content-type: application/vnd.apple.mpegurl"), "{h}");
+        assert!(
+            h.contains("content-type: application/vnd.apple.mpegurl"),
+            "{h}"
+        );
         assert!(h.contains("cache-control: no-cache"), "{h}");
         assert_eq!(body, b"#EXTM3U\n");
     }
