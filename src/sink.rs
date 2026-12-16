@@ -23,6 +23,8 @@ pub struct Sink {
     v_pts: i64,
     a_pts: i64,
     gop: i64,
+    width: u32,
+    height: u32,
     /// Pending planar samples (left, right) not yet a full AAC frame.
     pending: [Vec<f32>; 2],
 }
@@ -76,6 +78,8 @@ impl Sink {
             v_pts: 0,
             a_pts: 0,
             gop: cfg.fps as i64 * 2,
+            width: cfg.width,
+            height: cfg.height,
             pending: [Vec::new(), Vec::new()],
         })
     }
@@ -83,6 +87,12 @@ impl Sink {
     /// Encode one yuv420p frame of the output size. Every `fps*2`-th frame
     /// is forced to an IDR so each 2 s segment starts with one.
     pub fn write_video(&mut self, f: &frame::Video) -> anyhow::Result<()> {
+        if f.format() != format::Pixel::YUV420P || (f.width(), f.height()) != (self.width, self.height) {
+            bail!(
+                "sink expects yuv420p {}x{}, got {:?} {}x{}",
+                self.width, self.height, f.format(), f.width(), f.height()
+            );
+        }
         let key = self.v_pts % self.gop == 0;
         let pts = self.v_pts;
         self.v_pts += 1;
@@ -252,13 +262,22 @@ mod tests {
     }
 
     #[test]
+    fn wrong_size_frame_is_rejected() {
+        let c = cfg(&[("RESOLUTION", "320x240")]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Sink::open(dir.path(), &c, &Chosen { name: "libopenh264", device: None }).unwrap();
+        let err = s.write_video(&grey_frame(64, 64)).unwrap_err().to_string();
+        assert!(err.contains("320x240"), "{err}");
+    }
+
+    #[test]
     fn choose_falls_back() {
         if Path::new("/dev/dri").exists() || Path::new("/dev/nvidia0").exists() {
-            eprintln!("skipping: GPU devices present");
-            return;
+            eprintln!("skipping auto half: GPU devices present");
+        } else {
+            let auto = encoder::choose(&cfg(&[("ENCODER", "auto")])).unwrap();
+            assert_eq!(auto, Chosen { name: "libopenh264", device: None });
         }
-        let auto = encoder::choose(&cfg(&[("ENCODER", "auto")])).unwrap();
-        assert_eq!(auto, Chosen { name: "libopenh264", device: None });
         let c = cfg(&[("ENCODER", "vaapi"), ("GPU", "/dev/dri/renderD999")]);
         assert_eq!(c.encoder, EncoderChoice::Vaapi);
         let err = format!("{:#}", encoder::choose(&c).unwrap_err());
