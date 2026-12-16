@@ -64,7 +64,7 @@ impl Sink {
         let mut opts = Dictionary::new();
         opts.set("hls_time", "2");
         opts.set("hls_list_size", "6");
-        opts.set("hls_flags", "delete_segments+independent_segments");
+        opts.set("hls_flags", "delete_segments+independent_segments+temp_file");
         opts.set("hls_segment_type", "mpegts");
         opts.set("hls_segment_filename", &dir.join("live%d.ts").to_string_lossy());
         out.write_header_with(opts).context("writing HLS header")?;
