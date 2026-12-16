@@ -1,4 +1,5 @@
 mod config;
+mod scanner;
 
 use std::ffi::CStr;
 
