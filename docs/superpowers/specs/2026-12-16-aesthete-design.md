@@ -90,6 +90,12 @@ browsers, poor on TVs and the Pi, much more code) were rejected.
 - `ENCODER=auto|vaapi|nvenc|software`. Auto tries the hardware present and falls back to
   software; the choice is logged at start-up.
 - Encoded once for all screens.
+- Several GPUs: the image carries the drivers for all three vendors (Intel iHD, AMD Mesa VA-API,
+  NVIDIA through the container runtime), so one image works on any of them. `GPU` picks the device:
+  a render node such as `/dev/dri/renderD129` for VA-API, or an index such as `1` for NVIDIA.
+  Unset, auto tries every device it can see, NVIDIA first, then VA-API in render-node order, and
+  uses the first that passes the test encode. One GPU encodes at a time: the show is encoded once,
+  so a second GPU would add nothing. Start-up logs every device found and the one chosen.
 - "Hardware present" means a test encode succeeds at start-up; a device that is present but fails
   that test falls back to the next option, and the reason is logged. *(My call.)*
 
@@ -107,7 +113,7 @@ browsers, poor on TVs and the Pi, much more code) were rejected.
 
 **Configuration**
 - Environment variables (and matching command-line options): `MEDIA` (default `/media`),
-  `DELAY`, `SHUFFLE`, `RECURSIVE`, `SORT`, `ENCODER`, `RESOLUTION`, `FPS`, `CAPTION`, `PORT`.
+  `DELAY`, `SHUFFLE`, `RECURSIVE`, `SORT`, `ENCODER`, `GPU`, `RESOLUTION`, `FPS`, `CAPTION`, `PORT`.
 - Shipped with a `Dockerfile` and an example `docker-compose.yml` showing the `/dev/dri` and
   NVIDIA variants.
 
