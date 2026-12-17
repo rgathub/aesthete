@@ -441,6 +441,7 @@ mod tests {
             &Chosen {
                 name: "libopenh264",
                 device: None,
+                low_power: false,
             },
         )
         .unwrap();
@@ -501,7 +502,7 @@ mod tests {
     /// Video PTS step exactly 1/fps, audio gap-free, A/V within one AAC
     /// chunk at every segment boundary. Returns the video frame count.
     fn check_continuous(o: &Outcome, fps: u32) -> usize {
-        let segs = read_pts(&o);
+        let segs = read_pts(o);
         let v_step = 90000 / fps as i64;
         let a_step = 1024 * 90000 / 48000;
         let (mut last_v, mut last_a) = (None::<i64>, None::<i64>);
@@ -639,10 +640,10 @@ mod tests {
         let c = cfg(media.path());
         let b = media.path().join("b.png");
         let o = run_show(&c, &FakeClock::new(), |ev, _| {
-            if let Event::Start(p) = ev {
-                if p.ends_with("a.png") {
-                    std::fs::remove_file(&b).unwrap();
-                }
+            if let Event::Start(p) = ev
+                && p.ends_with("a.png")
+            {
+                std::fs::remove_file(&b).unwrap();
             }
             matches!(ev, Event::PassEnd)
         });
@@ -650,7 +651,7 @@ mod tests {
             o.played,
             [media.path().join("a.png"), media.path().join("c.png")]
         );
-        assert_eq!(o.skipped, [b.clone()]);
+        assert_eq!(o.skipped, std::slice::from_ref(&b));
         assert!(o.messages[0].contains(&*b.to_string_lossy()));
     }
 
@@ -761,6 +762,7 @@ mod tests {
             &Chosen {
                 name: "libopenh264",
                 device: None,
+                low_power: false,
             },
         )
         .unwrap();

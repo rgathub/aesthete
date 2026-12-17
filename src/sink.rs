@@ -71,6 +71,11 @@ impl Sink {
             "delete_segments+independent_segments+temp_file",
         );
         opts.set("hls_segment_type", "mpegts");
+        // Start the media sequence (and segment numbers) at the Unix time in
+        // seconds, so a restarted process always continues above the old
+        // sequence: with 2 s segments the old run advanced at most one
+        // number per 2 s, slower than the clock. Names stay `live<digits>.ts`.
+        opts.set("hls_start_number_source", "epoch");
         opts.set(
             "hls_segment_filename",
             &dir.join("live%d.ts").to_string_lossy(),
@@ -128,8 +133,8 @@ impl Sink {
         let n = f.samples();
         match f.format() {
             format::Sample::F32(format::sample::Type::Planar) => {
-                for c in 0..2 {
-                    self.pending[c].extend_from_slice(&f.plane::<f32>(c)[..n]);
+                for (c, buf) in self.pending.iter_mut().enumerate() {
+                    buf.extend_from_slice(&f.plane::<f32>(c)[..n]);
                 }
             }
             format::Sample::F32(format::sample::Type::Packed) => {
@@ -154,8 +159,8 @@ impl Sink {
             ChannelLayout::STEREO,
         );
         af.set_rate(SAMPLE_RATE);
-        for c in 0..2 {
-            let src: Vec<f32> = self.pending[c].drain(..n).collect();
+        for (c, buf) in self.pending.iter_mut().enumerate() {
+            let src: Vec<f32> = buf.drain(..n).collect();
             af.plane_mut::<f32>(c)[..n].copy_from_slice(&src);
         }
         af.set_pts(Some(self.a_pts));
@@ -278,7 +283,7 @@ mod tests {
             };
             match p.id() {
                 codec::Id::H264 => {
-                    assert_eq!(prof, ffmpeg::ffi::AV_PROFILE_H264_HIGH as i32);
+                    assert_eq!(prof, ffmpeg::ffi::AV_PROFILE_H264_HIGH);
                     assert_eq!(level, 41, "H.264 level");
                     assert_eq!((w, h), (1920, 1080));
                     saw_v = true;
@@ -310,6 +315,43 @@ mod tests {
         check_output(dir.path());
     }
 
+    fn media_sequence(dir: &Path) -> u64 {
+        let m3u8 = std::fs::read_to_string(dir.join("live.m3u8")).unwrap();
+        m3u8.lines()
+            .find_map(|l| l.strip_prefix("#EXT-X-MEDIA-SEQUENCE:"))
+            .unwrap_or_else(|| panic!("no media sequence:\n{m3u8}"))
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn media_sequence_is_epoch_based_and_grows_across_restarts() {
+        let enc = encoder::choose(&cfg(&[("ENCODER", "software")])).unwrap();
+        let a = run_sink(&enc);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let seq_a = media_sequence(a.path());
+        assert!(seq_a > 1_600_000_000 && seq_a <= now, "sequence {seq_a}");
+        for l in std::fs::read_to_string(a.path().join("live.m3u8"))
+            .unwrap()
+            .lines()
+            .filter(|l| l.ends_with(".ts"))
+        {
+            let digits = l.strip_prefix("live").and_then(|r| r.strip_suffix(".ts"));
+            assert!(
+                digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())),
+                "segment name {l}"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let b = run_sink(&enc);
+        let seq_b = media_sequence(b.path());
+        assert!(seq_b > seq_a, "{seq_b} <= {seq_a}");
+    }
+
     #[test]
     fn wrong_size_frame_is_rejected() {
         let c = cfg(&[("RESOLUTION", "320x240")]);
@@ -320,6 +362,7 @@ mod tests {
             &Chosen {
                 name: "libopenh264",
                 device: None,
+                low_power: false,
             },
         )
         .unwrap();
@@ -337,7 +380,8 @@ mod tests {
                 auto,
                 Chosen {
                     name: "libopenh264",
-                    device: None
+                    device: None,
+                    low_power: false,
                 }
             );
         }
