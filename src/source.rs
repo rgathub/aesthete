@@ -10,6 +10,7 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 use ffmpeg::{ChannelLayout, Rational, codec, filter, format, frame, media};
 use ffmpeg_next as ffmpeg;
+use ffmpeg_next::Rescale;
 
 use crate::config::Config;
 use crate::scanner::{Item, Kind};
@@ -350,6 +351,10 @@ fn video_graph(f: &frame::Video, tb: Rational, chain: &str) -> anyhow::Result<fi
 fn fit_chain(cfg: &Config, o: Orientation, fps: Option<f64>, caption: Option<&str>) -> String {
     let (w, h) = (cfg.width, cfg.height);
     let mut parts: Vec<String> = Vec::new();
+    // Make pixels square first: DVD/DV/HDV video stores 16:9 pictures in
+    // narrower frames (e.g. 720x576 at SAR 64/45), and the fit below works
+    // on stored pixels, so without this they come out squeezed.
+    parts.push("scale=trunc(iw*sar/2)*2:ih,setsar=1".into());
     if !o.filters.is_empty() {
         parts.push(o.filters.to_string());
     }
@@ -694,7 +699,26 @@ struct AudioIn {
     tb: Rational,
     dec: ffmpeg::decoder::Audio,
     graph: Option<filter::Graph>,
+    /// Rate, sample format and layout the graph was built for.
+    shape: Option<AudioShape>,
+    /// Whether the backlog cap already dropped audio in this item.
+    dropped: bool,
 }
+
+type AudioShape = (u32, i32, String);
+
+fn audio_shape(f: &frame::Audio) -> AudioShape {
+    (
+        f.rate(),
+        ffmpeg::ffi::AVSampleFormat::from(f.format()) as i32,
+        layout_name(f),
+    )
+}
+
+/// Decoded audio held while waiting for video: about 10 s. More than that
+/// means the file's audio runs far ahead of (or past) its video; the oldest
+/// is dropped so memory stays bounded.
+const MAX_PENDING_CHUNKS: usize = 10 * RATE / CHUNK;
 
 struct VideoSource {
     ictx: format::context::Input,
@@ -741,6 +765,8 @@ impl VideoSource {
                         tb: ast.time_base(),
                         dec,
                         graph: None,
+                        shape: None,
+                        dropped: false,
                     }),
                     Err(e) => {
                         log::warn!(
@@ -824,9 +850,32 @@ impl VideoSource {
         let Some(a) = self.audio.as_mut() else {
             return Ok(());
         };
+        if let (Some(f), Some(shape)) = (f, a.shape.as_ref())
+            && *shape != audio_shape(f)
+        {
+            // The sound format changed mid-file (5.1 to stereo at an ad
+            // break, joined clips): finish the old graph, then build a new
+            // one starting at this frame's time.
+            log::debug!("audio format changed; rebuilding the audio filter");
+            self.filter_audio(None)?;
+            let a = self.audio.as_mut().unwrap();
+            a.graph = None;
+            a.shape = None;
+            let ts = f.timestamp().or(f.pts()).unwrap_or(0);
+            let first = Rational::new(1, RATE as i32);
+            let first_pts = ts.rescale(a.tb, first);
+            a.graph = Some(audio_graph(f, a.tb, first_pts)?);
+            a.shape = Some(audio_shape(f));
+        }
+        let a = self.audio.as_mut().unwrap();
         if a.graph.is_none() {
             let Some(f) = f else { return Ok(()) };
-            a.graph = Some(audio_graph(f, a.tb, self.start)?);
+            a.graph = Some(audio_graph(
+                f,
+                a.tb,
+                (self.start * RATE as f64).round() as i64,
+            )?);
+            a.shape = Some(audio_shape(f));
         }
         let g = a.graph.as_mut().unwrap();
         match f {
@@ -858,6 +907,15 @@ impl VideoSource {
                 Err(e) if is_again(&e) => break,
                 Err(e) => return Err(e.into()),
             }
+        }
+        let over = self.gate.pending.len().saturating_sub(MAX_PENDING_CHUNKS);
+        if over > 0 {
+            let a = self.audio.as_mut().unwrap();
+            if !a.dropped {
+                log::warn!("audio runs more than 10 s ahead of video; dropping the excess");
+                a.dropped = true;
+            }
+            self.gate.pending.drain(..over);
         }
         Ok(())
     }
@@ -938,16 +996,12 @@ impl VideoSource {
     }
 }
 
-fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<filter::Graph> {
-    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 {
-        Rational::new(1, f.rate() as i32)
-    } else {
-        tb
-    };
+/// A channel layout as FFmpeg names it ("stereo", "5.1(side)", "3c").
+fn layout_name(f: &frame::Audio) -> String {
     let mut buf = [0 as std::ffi::c_char; 128];
     // SAFETY: ch_layout of a decoded frame is valid; buf is large enough and
     // NUL-terminated by av_channel_layout_describe.
-    let layout = unsafe {
+    unsafe {
         let r = ffmpeg::ffi::av_channel_layout_describe(
             &(*f.as_ptr()).ch_layout,
             buf.as_mut_ptr(),
@@ -958,7 +1012,17 @@ fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<fil
         } else {
             CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
         }
+    }
+}
+
+/// `first_pts` is where the item's audio should start, in 1/48000 s.
+fn audio_graph(f: &frame::Audio, tb: Rational, first_pts: i64) -> anyhow::Result<filter::Graph> {
+    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 {
+        Rational::new(1, f.rate() as i32)
+    } else {
+        tb
     };
+    let layout = layout_name(f);
     let args = format!(
         "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
         tb.numerator(),
@@ -981,8 +1045,7 @@ fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<fil
     g.output("in", 0)?
         .input("out", 0)?
         .parse(&format!(
-            "aresample=48000:async=1:first_pts={},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
-            (start * RATE as f64).round() as i64
+            "aresample=48000:async=1:first_pts={first_pts},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         ))?;
     g.validate()?;
     g.get("out").unwrap().sink().set_frame_size(CHUNK as u32);
@@ -1020,6 +1083,50 @@ mod tests {
     const W: u32 = 320;
     const H: u32 = 180;
     const FPS: u32 = 10;
+
+    /// Runs one solid white frame of `w`x`h` at `sar` through the fit chain
+    /// and returns the output frame.
+    fn fit_one(w: u32, h: u32, sar: (i32, i32)) -> frame::Video {
+        ffmpeg::init().unwrap();
+        let c = cfg(1);
+        let mut f = frame::Video::new(format::Pixel::YUV420P, w, h);
+        f.data_mut(0).fill(235);
+        f.data_mut(1).fill(128);
+        f.data_mut(2).fill(128);
+        // SAFETY: plain field write on a frame we own.
+        unsafe {
+            (*f.as_mut_ptr()).sample_aspect_ratio = ffmpeg::ffi::AVRational {
+                num: sar.0,
+                den: sar.1,
+            };
+        }
+        f.set_pts(Some(0));
+        let o = Orientation::from_exif(1);
+        let mut g = video_graph(&f, Rational::new(1, 25), &fit_chain(&c, o, None, None)).unwrap();
+        g.get("in").unwrap().source().add(&f).unwrap();
+        g.get("in").unwrap().source().flush().unwrap();
+        let mut out = None;
+        drain_video_sink(&mut g, |v| out = Some(v)).unwrap();
+        out.unwrap()
+    }
+
+    fn luma(f: &frame::Video, x: usize, y: usize) -> u8 {
+        f.data(0)[y * f.stride(0) + x]
+    }
+
+    #[test]
+    fn non_square_pixels_are_shown_at_their_real_shape() {
+        // 720x576 at SAR 64/45 is a 16:9 picture: it must fill a 16:9 output.
+        let out = fit_one(720, 576, (64, 45));
+        assert_eq!((out.width(), out.height()), (W, H));
+        assert!(
+            luma(&out, 2, (H / 2) as usize) > 200,
+            "no side bars for 16:9"
+        );
+        // The same frame with square pixels is 5:4 and gets side bars.
+        let out = fit_one(720, 576, (1, 1));
+        assert!(luma(&out, 2, (H / 2) as usize) < 40, "5:4 has side bars");
+    }
 
     fn cfg(delay: u64) -> Config {
         Config {
@@ -1152,6 +1259,57 @@ mod tests {
         assert!(
             (19..=21).contains(&d.video.len()),
             "frames: {}",
+            d.video.len()
+        );
+        let want = d.video.len() * ONE_FRAME;
+        assert!(
+            d.audio_samples.abs_diff(want) <= ONE_FRAME,
+            "audio {} vs {want}",
+            d.audio_samples
+        );
+    }
+
+    #[test]
+    fn audio_format_change_mid_file_keeps_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, out) = (
+            p(dir.path(), "a.ts"),
+            p(dir.path(), "b.ts"),
+            p(dir.path(), "ab.ts"),
+        );
+        for (path, rate, ch, off) in [(&a, "44100", "1", "0"), (&b, "48000", "2", "2")] {
+            ff(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x90:r=30:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=f=440:r={rate}:d=2"),
+                "-ac",
+                ch,
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "mp2",
+                "-output_ts_offset",
+                off,
+                "-f",
+                "mpegts",
+                path,
+            ]);
+        }
+        // Byte-joined transport streams: the second half switches from mono
+        // 44.1 kHz to stereo 48 kHz without a new file header.
+        let mut joined = std::fs::read(&a).unwrap();
+        joined.extend(std::fs::read(&b).unwrap());
+        std::fs::write(&out, joined).unwrap();
+        let d = drain(open(&item(&out, Kind::Video), &cfg(5), &|_| None).unwrap()).unwrap();
+        let frames = 4 * FPS as usize; // two 2 s halves
+        assert!(
+            d.video.len() + 2 >= frames,
+            "both halves played: {} of {frames} frames",
             d.video.len()
         );
         let want = d.video.len() * ONE_FRAME;
