@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- GPU order: integrated graphics are tried first, then dedicated cards (NVIDIA, then other
+  Intel/AMD cards), then software. Previously NVIDIA came first. The log labels each GPU
+  found as integrated or dedicated.
+
 - Live segments are kept in RAM by default (`/dev/shm/hls`), so the `--tmpfs` extra parameter
   is no longer needed. `HLS_DIR` moves them, for example `HLS_DIR=/tmp/hls` to use disk. The
   log says where they are and warns when there is too little room.

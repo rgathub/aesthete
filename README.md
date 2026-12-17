@@ -135,8 +135,11 @@ Every setting is an environment variable with a matching command-line option
 
 ### GPU selection
 
-With `ENCODER=auto` and no `GPU`, aesthete tries NVIDIA devices first, then VA-API render
-nodes in name order (`renderD128`, `renderD129`, …), then software. Each candidate must pass a
+With `ENCODER=auto` and no `GPU`, aesthete tries integrated graphics first (built into the
+CPU), then dedicated cards (NVIDIA, then other Intel/AMD cards such as Arc or Radeon), then
+software. Intel graphics at PCI address `00:02.0` count as integrated; AMD graphics with
+2 GB of video memory or less count as integrated (APUs); everything else is dedicated.
+Within each group, render nodes are tried in name order (`renderD128`, `renderD129`, …). Each candidate must pass a
 one-frame test encode; a device that is present but broken (wrong driver, NVIDIA runtime
 missing) is logged and skipped. The log lists every device found and the one chosen:
 
