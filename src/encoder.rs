@@ -29,15 +29,16 @@ pub struct Chosen {
     pub low_power: bool,
 }
 
-/// Pick an encoder per Global Constraints: NVENC, then VA-API render nodes in
-/// name order, then OpenH264. Every candidate must pass a 1-frame test encode.
+/// Pick an encoder: integrated GPUs (VA-API) first, then dedicated ones
+/// (NVENC, then other VA-API render nodes), then OpenH264. Every candidate
+/// must pass a 1-frame test encode.
 pub fn choose(cfg: &Config) -> anyhow::Result<Chosen> {
     ffmpeg::init()?;
     match cfg.encoder {
         EncoderChoice::Software => try_candidate(software(), cfg),
         EncoderChoice::Vaapi => {
             let mut last = None;
-            for c in vaapi_candidates(cfg)? {
+            for c in order_candidates(vaapi_candidates(cfg)?, None) {
                 match try_candidate(c, cfg) {
                     Ok(c) => return Ok(c),
                     Err(e) => last = Some(e),
@@ -49,15 +50,13 @@ pub fn choose(cfg: &Config) -> anyhow::Result<Chosen> {
         }
         EncoderChoice::Nvenc => try_candidate(nvenc_candidate(cfg)?, cfg),
         EncoderChoice::Auto => {
-            let mut cands = Vec::new();
-            match nvenc_candidate(cfg) {
-                Ok(c) => cands.push(c),
-                Err(e) => log::info!("encoder: NVENC not considered: {e:#}"),
-            }
-            match vaapi_candidates(cfg) {
-                Ok(v) => cands.extend(v),
-                Err(e) => log::info!("encoder: VA-API not considered: {e:#}"),
-            }
+            let nvenc = nvenc_candidate(cfg)
+                .inspect_err(|e| log::info!("encoder: NVENC not considered: {e:#}"))
+                .ok();
+            let vaapi = vaapi_candidates(cfg)
+                .inspect_err(|e| log::info!("encoder: VA-API not considered: {e:#}"))
+                .unwrap_or_default();
+            let mut cands = order_candidates(vaapi, nvenc);
             cands.push(software());
             for c in cands {
                 match try_candidate(c, cfg) {
@@ -136,9 +135,83 @@ fn nvenc_candidate(cfg: &Config) -> anyhow::Result<Chosen> {
     })
 }
 
-/// VA-API render nodes to try: `GPU` (an index N → renderD(128+N), or a path),
-/// else every `/dev/dri/renderD*` in name order.
-fn vaapi_candidates(cfg: &Config) -> anyhow::Result<Vec<Chosen>> {
+/// Whether a GPU is built into the CPU or is a separate card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuKind {
+    Integrated,
+    Dedicated,
+}
+
+/// What sysfs says about one render node.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct NodeInfo {
+    /// PCI vendor id (0x8086 Intel, 0x1002 AMD).
+    vendor: Option<u16>,
+    /// PCI address such as `0000:00:02.0`.
+    pci: Option<String>,
+    /// AMD only: dedicated video memory in bytes.
+    vram: Option<u64>,
+}
+
+const INTEL: u16 = 0x8086;
+const AMD: u16 = 0x1002;
+/// AMD graphics with at most this much video memory are treated as
+/// integrated (APUs get a small slice of system memory; cards have more).
+const APU_VRAM_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Intel integrated graphics always sit at 00:02.0 on the CPU's own bus;
+/// Intel Arc cards sit elsewhere. AMD: see [`APU_VRAM_MAX`]. Anything else,
+/// or anything unreadable, counts as dedicated.
+fn classify(info: &NodeInfo) -> GpuKind {
+    match info.vendor {
+        Some(INTEL) if info.pci.as_deref().is_some_and(|p| p.ends_with(":00:02.0")) => {
+            GpuKind::Integrated
+        }
+        Some(AMD) if info.vram.is_some_and(|v| v <= APU_VRAM_MAX) => GpuKind::Integrated,
+        _ => GpuKind::Dedicated,
+    }
+}
+
+/// Read `<sys>/class/drm/<node>/device/…` for a render node.
+fn node_info(sys: &Path, node: &str) -> NodeInfo {
+    let dev = sys.join("class/drm").join(node).join("device");
+    let read = |f: &str| std::fs::read_to_string(dev.join(f)).ok();
+    NodeInfo {
+        vendor: read("vendor")
+            .and_then(|v| u16::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()),
+        pci: std::fs::canonicalize(&dev)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        vram: read("mem_info_vram_total").and_then(|v| v.trim().parse().ok()),
+    }
+}
+
+fn vendor_name(v: Option<u16>) -> &'static str {
+    match v {
+        Some(INTEL) => "Intel",
+        Some(AMD) => "AMD",
+        Some(_) => "other vendor",
+        None => "unknown vendor",
+    }
+}
+
+/// Try order: integrated VA-API nodes, then NVENC, then dedicated VA-API
+/// nodes; each group keeps its input order.
+fn order_candidates(vaapi: Vec<(Chosen, GpuKind)>, nvenc: Option<Chosen>) -> Vec<Chosen> {
+    let (integrated, dedicated): (Vec<_>, Vec<_>) = vaapi
+        .into_iter()
+        .partition(|(_, k)| *k == GpuKind::Integrated);
+    integrated
+        .into_iter()
+        .map(|(c, _)| c)
+        .chain(nvenc)
+        .chain(dedicated.into_iter().map(|(c, _)| c))
+        .collect()
+}
+
+/// VA-API render nodes to try, each with its kind: `GPU` (an index N →
+/// renderD(128+N), or a path), else every `/dev/dri/renderD*` in name order.
+fn vaapi_candidates(cfg: &Config) -> anyhow::Result<Vec<(Chosen, GpuKind)>> {
     if encoder::find_by_name(VAAPI).is_none() {
         bail!("{VAAPI} is not built into this FFmpeg");
     }
@@ -173,12 +246,145 @@ fn vaapi_candidates(cfg: &Config) -> anyhow::Result<Vec<Chosen>> {
     }
     Ok(paths
         .into_iter()
-        .map(|p| Chosen {
-            name: VAAPI,
-            device: Some(p),
-            low_power: false,
+        .map(|p| {
+            let node = Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let info = node_info(Path::new("/sys"), &node);
+            let kind = classify(&info);
+            log::info!(
+                "encoder: GPU {p}: {}, {} ({})",
+                vendor_name(info.vendor),
+                match kind {
+                    GpuKind::Integrated => "integrated",
+                    GpuKind::Dedicated => "dedicated",
+                },
+                info.pci.as_deref().unwrap_or("no PCI address")
+            );
+            let c = Chosen {
+                name: VAAPI,
+                device: Some(p),
+                low_power: false,
+            };
+            (c, kind)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn intel(pci: &str) -> NodeInfo {
+        NodeInfo {
+            vendor: Some(INTEL),
+            pci: Some(pci.into()),
+            vram: None,
+        }
+    }
+
+    fn amd(vram_gb: u64) -> NodeInfo {
+        NodeInfo {
+            vendor: Some(AMD),
+            pci: Some("0000:05:00.0".into()),
+            vram: Some(vram_gb << 30),
+        }
+    }
+
+    fn node(n: u32) -> Chosen {
+        Chosen {
+            name: VAAPI,
+            device: Some(format!("/dev/dri/renderD{n}")),
+            low_power: false,
+        }
+    }
+
+    fn nvenc() -> Chosen {
+        Chosen {
+            name: NVENC,
+            device: None,
+            low_power: false,
+        }
+    }
+
+    #[test]
+    fn intel_on_cpu_bus_is_integrated_arc_is_dedicated() {
+        assert_eq!(classify(&intel("0000:00:02.0")), GpuKind::Integrated);
+        assert_eq!(classify(&intel("0000:03:00.0")), GpuKind::Dedicated);
+    }
+
+    #[test]
+    fn amd_by_video_memory() {
+        assert_eq!(classify(&amd(1)), GpuKind::Integrated);
+        assert_eq!(classify(&amd(2)), GpuKind::Integrated);
+        assert_eq!(classify(&amd(8)), GpuKind::Dedicated);
+        let no_vram = NodeInfo {
+            vram: None,
+            ..amd(1)
+        };
+        assert_eq!(classify(&no_vram), GpuKind::Dedicated);
+    }
+
+    #[test]
+    fn unknown_or_unreadable_is_dedicated() {
+        assert_eq!(classify(&NodeInfo::default()), GpuKind::Dedicated);
+        let other = NodeInfo {
+            vendor: Some(0x10de),
+            ..intel("0000:00:02.0")
+        };
+        assert_eq!(classify(&other), GpuKind::Dedicated);
+    }
+
+    #[test]
+    fn integrated_then_nvenc_then_dedicated() {
+        let v = vec![
+            (node(128), GpuKind::Dedicated),
+            (node(129), GpuKind::Integrated),
+            (node(130), GpuKind::Dedicated),
+        ];
+        let order: Vec<_> = order_candidates(v, Some(nvenc()))
+            .into_iter()
+            .map(|c| describe(&c))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "h264_vaapi on /dev/dri/renderD129",
+                "h264_nvenc",
+                "h264_vaapi on /dev/dri/renderD128",
+                "h264_vaapi on /dev/dri/renderD130",
+            ]
+        );
+    }
+
+    #[test]
+    fn without_nvenc_order_is_integrated_then_dedicated() {
+        let v = vec![
+            (node(128), GpuKind::Dedicated),
+            (node(129), GpuKind::Integrated),
+        ];
+        let order: Vec<_> = order_candidates(v, None)
+            .into_iter()
+            .map(|c| c.device.unwrap())
+            .collect();
+        assert_eq!(order, ["/dev/dri/renderD129", "/dev/dri/renderD128"]);
+    }
+
+    #[test]
+    fn node_info_reads_sysfs() {
+        let sys = tempfile::tempdir().unwrap();
+        let pci = sys.path().join("devices/pci0000:00/0000:00:02.0");
+        std::fs::create_dir_all(&pci).unwrap();
+        std::fs::write(pci.join("vendor"), "0x8086\n").unwrap();
+        let drm = sys.path().join("class/drm/renderD128");
+        std::fs::create_dir_all(&drm).unwrap();
+        std::os::unix::fs::symlink(&pci, drm.join("device")).unwrap();
+        let info = node_info(sys.path(), "renderD128");
+        assert_eq!(info, intel("0000:00:02.0"));
+        assert_eq!(classify(&info), GpuKind::Integrated);
+        assert_eq!(node_info(sys.path(), "renderD999"), NodeInfo::default());
+    }
 }
 
 /// Encode one grey frame at the output size and rate (so a device that
