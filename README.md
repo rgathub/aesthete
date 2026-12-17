@@ -9,8 +9,10 @@ Raspberry Pi.
 - Screens need nothing special: a browser, VLC or mpv.
 - Pictures and videos, with their sound, in the same show.
 - H.264 encoding on Intel/AMD (VA-API) or NVIDIA (NVENC) GPUs, software fallback (OpenH264).
-- Built to run unattended: files that fail to decode are skipped, new files are picked up on
-  the next pass, and a watchdog restarts a stuck stream.
+- Built to run unattended: files that fail to decode (or were deleted) are skipped, the
+  folder is rescanned in the background for the next pass, and a watchdog restarts a stuck
+  stream.
+- Optional mute (`MUTE=1`) for a silent show.
 - Nothing on the network can change the show: no remote, no API, no controls.
 
 ## Quick start
@@ -178,18 +180,31 @@ Example: `CAPTION="%n  (%u/%l)"`.
 
 Use the server's LAN IP address or host name, not `localhost`. The stream is H.264 High /
 AAC-LC 48 kHz stereo in 2-second MPEG-TS segments, which all of the above decode in hardware.
+The playlist and segments are served with `Access-Control-Allow-Origin: *`, so web players on
+other addresses (casting pages, TV web apps) can load them too.
 
 ## Formats
 
 - **Pictures:** JPEG, PNG, GIF (animated GIFs animate), WebP, AVIF, BMP, TIFF, HEIC/HEIF.
-  EXIF orientation is honoured. RAW files (`.dng`, `.cr2`, `.nef`, `.arw`) are tried, but
-  FFmpeg decodes only some DNGs; the rest are skipped with a log line.
+  iPhone HEIC photos, stored as a grid of tiles, are assembled into the whole picture.
+  Rotation is honoured from EXIF (JPEG, TIFF/DNG, PNG, WebP) and, where FFmpeg reports it,
+  from HEIF/AVIF.
+  Animated WebP is not supported by the bundled FFmpeg 7.1. Pictures over 100 megapixels are
+  skipped. RAW files (`.dng`, `.cr2`, `.nef`, `.arw`) are tried, but FFmpeg decodes only some
+  DNGs; the rest are skipped with a log line.
 - **Videos:** whatever the bundled FFmpeg 7.1 decodes: H.264, HEVC, VP8/VP9, AV1, MPEG-2/4
   and more, in MP4, MOV, MKV, WebM, AVI, MPEG-TS, 3GP and others. Videos without sound get
-  silence; other sizes and frame rates are scaled, letterboxed and converted.
+  silence; other sizes and frame rates are scaled, letterboxed and converted. Widescreen
+  video with non-square pixels (DVD, DV, HDV) is shown at its real shape, and a sound format
+  that changes partway through a video (TV recordings, joined clips) keeps playing.
 - Files are recognised by extension; hidden files are ignored.
 
-An empty or unreadable folder shows a "No media found" slide and is rescanned every minute.
+The folder is rescanned in the background while each pass plays, so new and deleted files
+take effect on the next pass without interrupting the stream. If a scan of a very large or
+network folder is still running when it is needed, a "Scanning media" slide shows until it
+finishes. A file deleted before its turn is skipped. An empty or unreadable folder shows a
+"No media found" slide and is rescanned every minute. With shuffle on, every pass gets a new
+order and the last item of a pass is never first in the next.
 
 ## Troubleshooting
 
@@ -205,7 +220,11 @@ An empty or unreadable folder shows a "No media found" slide and is rescanned ev
   for 30 s, and `restart: unless-stopped` brings it back. Repeated restarts mean the encoder
   stalls; try `ENCODER=software` to confirm, and report the log.
 - **Health status:** `docker inspect -f '{{.State.Health.Status}}' <container>` is `healthy`
-  while `live.m3u8` is less than 30 s old (checked by `aesthete --healthcheck`).
+  while `live.m3u8` is less than 30 s old (checked by `aesthete --healthcheck`, which follows
+  the segment folder the server uses, whether set by `HLS_DIR` or `--hls-dir`).
+- **A screen stalls after the container restarted:** the new run's first segments are marked
+  as a discontinuity, which current players handle; if an older player stays frozen, reload
+  the stream on it.
 - **A file never shows:** it was skipped; search the log for `skipping`.
 - **Stuttering in software mode:** OpenH264 at 1080p30 needs a reasonably modern CPU; try
   `RESOLUTION=1280x720` or `FPS=25`.
@@ -228,7 +247,9 @@ of `docker/Dockerfile`) and fails the build if FFmpeg was configured with `--ena
 Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` runs the release workflow: it
 builds and tests everything, smoke-tests the image, publishes it to the GitHub Container
 Registry as `ghcr.io/rgathub/aesthete:X.Y.Z`, `:X.Y` and `:latest`, and creates a GitHub
-release. Only `linux/amd64` is built.
+release. The image that is published is the exact one that passed the smoke test. Only
+`linux/amd64` is built. The workflows' GitHub Actions are pinned to commits and kept current
+by Dependabot.
 
 The image is public: `docker pull ghcr.io/rgathub/aesthete:latest` works without signing in.
 
