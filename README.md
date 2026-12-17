@@ -70,17 +70,8 @@ Both compose files cap Docker's logs at 3 × 10 MB (`logging:`).
 
 ## Unraid
 
-Stock Unraid has no `docker compose`. Use the released image `ghcr.io/rgathub/aesthete:latest`
-(public, no sign-in needed), or build it on
-the server from a terminal on the Unraid host:
-
-```sh
-cd /mnt/user/appdata                   # any share with a few GB free
-git clone <this repository> aesthete && cd aesthete
-docker build --target runtime -t ghcr.io/rgathub/aesthete:latest -f docker/Dockerfile .   # 10–30 min
-```
-
-Then run it in one of two ways.
+Use the released image `ghcr.io/rgathub/aesthete:latest`. It is public, so Unraid pulls it
+without signing in; there is nothing to build on the server. Run it in one of two ways.
 
 **Compose Manager plugin** (Community Applications → *Docker Compose Manager*): add a stack,
 paste `docker-compose.yml` (Intel/AMD/CPU) or `docker-compose.nvidia.yml`, and replace the
@@ -118,8 +109,10 @@ docker run -d --name aesthete --restart unless-stopped \
 ```
 
 Replace `/mnt/user/media` with your own share. Check `docker logs aesthete | grep encoder`
-to see which encoder was chosen. After `git pull`, rebuild the image and recreate the
-container to update.
+to see which encoder was chosen. To update, pull the new image and recreate the container:
+Unraid's Docker tab offers this when an update is available (*Apply update*), or run
+`docker pull ghcr.io/rgathub/aesthete:latest` and repeat the `docker run` above after
+`docker rm -f aesthete`.
 
 ## Settings
 
