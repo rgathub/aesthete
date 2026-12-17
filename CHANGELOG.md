@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- FFmpeg 9.1 (from 7.1.1) with ffmpeg-next 9, OpenH264 2.7.0 (from 2.4.1),
+  Debian 13 trixie as the base image (from 12 bookworm), rand 0.10 and
+  walkdir 3. Animated WebP now animates. NVIDIA codec headers stay at 12.2,
+  so the minimum NVIDIA driver is unchanged.
+
 ## [0.3.0] - 2026-12-17
 
 - `MUTE=1` replaces all sound with silence; the stream keeps a silent audio track.

@@ -189,10 +189,10 @@ other addresses (casting pages, TV web apps) can load them too.
   iPhone HEIC photos, stored as a grid of tiles, are assembled into the whole picture.
   Rotation is honoured from EXIF (JPEG, TIFF/DNG, PNG, WebP) and, where FFmpeg reports it,
   from HEIF/AVIF.
-  Animated WebP is not supported by the bundled FFmpeg 7.1. Pictures over 100 megapixels are
+  Animated WebP animates. Pictures over 100 megapixels are
   skipped. RAW files (`.dng`, `.cr2`, `.nef`, `.arw`) are tried, but FFmpeg decodes only some
   DNGs; the rest are skipped with a log line.
-- **Videos:** whatever the bundled FFmpeg 7.1 decodes: H.264, HEVC, VP8/VP9, AV1, MPEG-2/4
+- **Videos:** whatever the bundled FFmpeg 9.1 decodes: H.264, HEVC, VP8/VP9, AV1, MPEG-2/4
   and more, in MP4, MOV, MKV, WebM, AVI, MPEG-TS, 3GP and others. Videos without sound get
   silence; other sizes and frame rates are scaled, letterboxed and converted. Widescreen
   video with non-square pixels (DVD, DV, HDV) is shown at its real shape, and a sound format
@@ -238,7 +238,7 @@ docker build --target runtime -t aesthete -f docker/Dockerfile .      # the imag
 docker compose -f docker-compose.dev.yml run --rm dev cargo test      # tests
 ```
 
-The Dockerfile builds FFmpeg 7.1.1 and OpenH264 2.4.1 from source (pinned tags at the top
+The Dockerfile builds FFmpeg 9.1 and OpenH264 2.7.0 from source (pinned tags at the top
 of `docker/Dockerfile`) and fails the build if FFmpeg was configured with `--enable-gpl` or
 `--enable-nonfree`.
 
