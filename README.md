@@ -130,6 +130,7 @@ Every setting is an environment variable with a matching command-line option
 | `CAPTION`    | `--caption`    | unset       | Caption line burned into the picture (see below). |
 | `PORT`       | `--port`       | `8080`      | HTTP port inside the container. |
 | `HLS_DIR`    | `--hls-dir`    | `/dev/shm/hls` | Folder for the live segments. The default is RAM (Docker's `/dev/shm`, no setup needed, uses about 10 MB); `/tmp/hls` writes them to disk instead. The log shows which, and how much room is left. |
+| `MUTE`       | `--mute`       | `0`         | `1` replaces all sound with silence. The stream keeps a silent audio track, so players behave the same. |
 
 `RUST_LOG` (default `info`) sets the log level. `aesthete --help` lists the options.
 

@@ -35,6 +35,7 @@ pub struct Config {
     pub caption: Option<String>,
     pub port: u16,
     pub hls_dir: PathBuf,
+    pub mute: bool,
 }
 
 /// Where live segments go unless `HLS_DIR` says otherwise: Docker's
@@ -90,6 +91,9 @@ struct Args {
     /// Folder for the live segments (default: RAM, /dev/shm/hls)
     #[arg(long, env = "HLS_DIR", default_value = DEFAULT_HLS_DIR)]
     hls_dir: PathBuf,
+    /// Replace all sound with silence (0 or 1); the stream keeps its audio track
+    #[arg(long, env = "MUTE", default_value = "0", action = clap::ArgAction::Set, value_parser = parse_bool)]
+    mute: bool,
 }
 
 fn parse_bool(s: &str) -> Result<bool, String> {
@@ -143,6 +147,7 @@ impl Config {
             caption: a.caption.filter(|c| !c.is_empty()),
             port: a.port,
             hls_dir: a.hls_dir,
+            mute: a.mute,
         })
     }
 }
@@ -154,7 +159,7 @@ pub(crate) mod test_support {
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
-    const VARS: [&str; 12] = [
+    const VARS: [&str; 13] = [
         "MEDIA",
         "DELAY",
         "SHUFFLE",
@@ -167,6 +172,7 @@ pub(crate) mod test_support {
         "CAPTION",
         "PORT",
         "HLS_DIR",
+        "MUTE",
     ];
 
     /// Holds the global env lock and clears all aesthete variables on entry
@@ -233,6 +239,7 @@ mod tests {
         assert_eq!(c.gpu, None);
         assert_eq!((c.width, c.height), (1920, 1080));
         assert_eq!(c.hls_dir, PathBuf::from("/dev/shm/hls"));
+        assert!(!c.mute);
         assert_eq!(c.fps, 30);
         assert_eq!(c.caption, None);
         assert_eq!(c.port, 8080);
@@ -312,6 +319,13 @@ mod tests {
         assert!(with_env(&[], || parse(&["--sort", "random"])).is_err());
         assert!(with_env(&[], || parse(&["--encoder", "x264"])).is_err());
         assert!(with_env(&[], || parse(&["--fps", "0"])).is_err());
+    }
+
+    #[test]
+    fn mute_from_env_or_flag() {
+        assert!(with_env(&[("MUTE", "1")], || parse(&[]).unwrap()).mute);
+        assert!(with_env(&[], || parse(&["--mute", "1"]).unwrap()).mute);
+        assert!(with_env(&[("MUTE", "2")], || parse(&[])).is_err());
     }
 
     #[test]

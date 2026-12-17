@@ -227,7 +227,11 @@ impl<'a> Show<'a> {
     }
 
     fn write_source_audio(&mut self, a: &frame::Audio) -> anyhow::Result<()> {
-        self.sink.write_audio(a)?;
+        if self.cfg.mute {
+            self.sink.write_audio(&silenced(a))?;
+        } else {
+            self.sink.write_audio(a)?;
+        }
         self.audio_samples += a.samples() as u64;
         Ok(())
     }
@@ -295,6 +299,23 @@ fn silence_chunk() -> frame::Audio {
     a
 }
 
+/// A copy of `a` with every sample zeroed (silence in the float formats
+/// the show uses), same length and timing, for `MUTE=1`.
+fn silenced(a: &frame::Audio) -> frame::Audio {
+    let mut s = a.clone();
+    if s.format() == format::Sample::F32(format::sample::Type::Planar) {
+        // `data_mut` only sizes plane 0 for planar audio; go per channel.
+        for c in 0..s.planes() {
+            s.plane_mut::<f32>(c).fill(0.0);
+        }
+    } else {
+        for p in 0..s.planes() {
+            s.data_mut(p).fill(0);
+        }
+    }
+    s
+}
+
 /// Marks sink failures so they are not mistaken for a bad item.
 fn fatal(e: anyhow::Error) -> anyhow::Error {
     e.context(SinkFailed)
@@ -339,6 +360,7 @@ mod tests {
             caption: Some("%n %u/%l".into()),
             port: 8080,
             hls_dir: PathBuf::from("/dev/shm/hls"),
+            mute: false,
         }
     }
 
@@ -749,6 +771,21 @@ mod tests {
             o.messages
         );
         assert_eq!(check_continuous(&o, FPS), 25);
+    }
+
+    #[test]
+    fn silenced_keeps_length_and_zeroes_samples() {
+        let mut a = silence_chunk();
+        for c in 0..2 {
+            a.plane_mut::<f32>(c)[..CHUNK].fill(0.5);
+        }
+        let s = silenced(&a);
+        assert_eq!((s.samples(), s.rate(), s.planes()), (CHUNK, SAMPLE_RATE, 2));
+        for c in 0..2 {
+            assert!(s.plane::<f32>(c)[..CHUNK].iter().all(|&x| x == 0.0));
+        }
+        // The original is untouched.
+        assert_eq!(a.plane::<f32>(0)[0], 0.5);
     }
 
     #[test]
