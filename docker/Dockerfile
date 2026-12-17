@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # aesthete build. Stages:
-#   ffmpeg  - LGPL FFmpeg 7.1 built from source into /opt/ffmpeg
+#   ffmpeg  - LGPL FFmpeg 9.1 built from source into /opt/ffmpeg
 #   dev     - ffmpeg + Rust toolchain; used by docker-compose.dev.yml
 #   build   - release binary
 #   runtime - slim image that is shipped
@@ -10,20 +10,21 @@
 # a build-time check below fails the image if either slips in.
 #
 # Sources and versions (pinned):
-#   FFmpeg            n7.1.1   (built from source, LGPL-2.1+)
-#   OpenH264          v2.4.1   (built from source, BSD-2-Clause)
-#   nv-codec-headers  n12.2.72.0 (headers only, MIT)
-#   libva, dav1d, libwebp, freetype: Debian bookworm packages
-#     (libva-dev 2.17 MIT, libdav1d-dev 1.0 BSD-2, libwebp-dev 1.2.4 BSD-3,
-#      libfreetype-dev 2.12 FTL/GPLv2 dual - used under FTL, libharfbuzz-dev 6.0 MIT
+#   FFmpeg            n9.1     (built from source, LGPL-2.1+)
+#   OpenH264          v2.7.0   (built from source, BSD-2-Clause)
+#   nv-codec-headers  n12.2.72.0 (headers only, MIT; 12.2 keeps the minimum
+#                     NVIDIA driver at 550, 13.x would raise it)
+#   libva, dav1d, libwebp, freetype: Debian trixie packages
+#     (libva-dev 2.22 MIT, libdav1d-dev 1.5 BSD-2, libwebp-dev 1.5 BSD-3,
+#      libfreetype-dev 2.13 FTL/GPLv2 dual - used under FTL, libharfbuzz-dev 10.2 MIT
 #      - drawtext needs both since FFmpeg 6.1). None is GPL-only,
 #     so distro packages are used for speed instead of building from source.
 
-ARG DEBIAN_IMAGE=debian:bookworm-slim
+ARG DEBIAN_IMAGE=debian:trixie-slim
 
 FROM ${DEBIAN_IMAGE} AS ffmpeg
-ARG FFMPEG_VERSION=n7.1.1
-ARG OPENH264_VERSION=v2.4.1
+ARG FFMPEG_VERSION=n9.1
+ARG OPENH264_VERSION=v2.7.0
 ARG NVCODEC_VERSION=n12.2.72.0
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates git build-essential pkg-config nasm meson ninja-build \
@@ -85,7 +86,7 @@ FROM ${DEBIAN_IMAGE} AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libva2 libva-drm2 libdrm2 \
         intel-media-va-driver mesa-va-drivers \
-        libdav1d6 libwebp7 libwebpmux3 libwebpdemux2 libfreetype6 libharfbuzz0b \
+        libdav1d7 libwebp7 libwebpmux3 libwebpdemux2 libfreetype6 libharfbuzz0b \
         fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ffmpeg /opt/ffmpeg/lib /opt/ffmpeg/lib

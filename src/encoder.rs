@@ -707,19 +707,35 @@ fn build_upload(
         ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32
     );
     g.add(&filter::find("buffer").unwrap(), "in", &args)?;
+    g.add(&filter::find("format").unwrap(), "nv12", "pix_fmts=nv12")?;
     g.add(&filter::find("buffersink").unwrap(), "out", "")?;
-    g.output("in", 0)?
-        .input("out", 0)?
-        .parse("format=nv12,hwupload")?;
-    // SAFETY: iterate the graph's own filter array; each hwupload context gets
-    // its own reference to the device (freed with the graph).
+    // hwupload needs its device before it is initialised, and FFmpeg 8+
+    // initialises filters while parsing a chain: so create it by hand, set
+    // the device, then initialise and link it.
+    // SAFETY: the filter is allocated in and owned by the graph; it gets its
+    // own reference to the device (freed with the graph); links connect
+    // filters of this graph by valid pad indices.
     unsafe {
         let gp = g.as_mut_ptr();
-        for i in 0..(*gp).nb_filters as usize {
-            let fc = *(*gp).filters.add(i);
-            let name = std::ffi::CStr::from_ptr((*(*fc).filter).name);
-            if name.to_bytes() == b"hwupload" {
-                (*fc).hw_device_ctx = ffi::av_buffer_ref(dev.0);
+        let up = ffi::avfilter_graph_alloc_filter(
+            gp,
+            ffi::avfilter_get_by_name(c"hwupload".as_ptr()),
+            c"up".as_ptr(),
+        );
+        if up.is_null() {
+            bail!("cannot create the hwupload filter");
+        }
+        (*up).hw_device_ctx = ffi::av_buffer_ref(dev.0);
+        let r = ffi::avfilter_init_str(up, ptr::null());
+        if r < 0 {
+            bail!("initialising hwupload: {}", ffmpeg::Error::from(r));
+        }
+        let mut ctx = |name: &str| g.get(name).unwrap().as_mut_ptr();
+        let (src, fmt, out) = (ctx("in"), ctx("nv12"), ctx("out"));
+        for (a, b) in [(src, fmt), (fmt, up), (up, out)] {
+            let r = ffi::avfilter_link(a, 0, b, 0);
+            if r < 0 {
+                bail!("linking the upload graph: {}", ffmpeg::Error::from(r));
             }
         }
     }

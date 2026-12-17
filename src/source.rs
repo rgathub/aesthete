@@ -382,7 +382,7 @@ fn video_graph(f: &frame::Video, tb: Rational, chain: &str) -> anyhow::Result<fi
         tb
     };
     let args = format!(
-        "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}:colorspace={}:range={}",
+        "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}:colorspace={}:range={}:chroma_location={}",
         f.width(),
         f.height(),
         ffmpeg::ffi::AVPixelFormat::from(f.format()) as i32,
@@ -392,7 +392,9 @@ fn video_graph(f: &frame::Video, tb: Rational, chain: &str) -> anyhow::Result<fi
         sar.denominator(),
         // SAFETY: plain field reads of a valid frame.
         unsafe { (*f.as_ptr()).colorspace as i32 },
-        unsafe { (*f.as_ptr()).color_range as i32 }
+        unsafe { (*f.as_ptr()).color_range as i32 },
+        // FFmpeg 8+ compares this too and warns when a frame differs.
+        unsafe { (*f.as_ptr()).chroma_location as i32 }
     );
     g.add(
         &filter::find("buffer").context("buffer filter")?,
@@ -1831,6 +1833,33 @@ mod tests {
             d.video[0].data(0),
             d.video[4].data(0),
             "animation not playing"
+        );
+    }
+
+    #[test]
+    fn webp_animation_plays() {
+        // Animated WebP decodes since FFmpeg 8; it must animate like a GIF.
+        let dir = tempfile::tempdir().unwrap();
+        let path = p(dir.path(), "anim.webp");
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x64:r=3",
+            "-frames:v",
+            "3",
+            "-c:v",
+            "libwebp_anim",
+            "-loop",
+            "0",
+            &path,
+        ]);
+        let d = drain(open(&item(&path, Kind::Picture), &cfg(2), &|_| None).unwrap()).unwrap();
+        assert_eq!(d.video.len(), 2 * FPS as usize);
+        assert_ne!(
+            d.video[0].data(0),
+            d.video[4].data(0),
+            "WebP animation not playing"
         );
     }
 

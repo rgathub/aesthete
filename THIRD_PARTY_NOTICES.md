@@ -17,8 +17,8 @@ See the License for the specific language governing permissions and limitations.
 
 ## FFmpeg
 
-- Version: 7.1.1 (git tag `n7.1.1`), built from source in `docker/Dockerfile` (`ffmpeg` stage)
-- Source: https://git.ffmpeg.org/ffmpeg.git, tag `n7.1.1`; the exact configure line is in the
+- Version: 9.1 (git tag `n9.1`), built from source in `docker/Dockerfile` (`ffmpeg` stage)
+- Source: https://git.ffmpeg.org/ffmpeg.git, tag `n9.1`; the exact configure line is in the
   Dockerfile and printed by `ffmpeg -buildconf` in the `ffmpeg`/`dev` stages
 - Licence: GNU Lesser General Public License v2.1 or later, https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
 - Configured **without** `--enable-gpl` and `--enable-nonfree`; the build fails if either is
@@ -26,16 +26,17 @@ See the License for the specific language governing permissions and limitations.
 
 On request, for at least three years from the date you received the image, the
 maintainer will provide the complete corresponding source of the FFmpeg (and OpenH264) build
-shipped in it; open an issue on the project's repository. The source can also be rebuilt
-exactly from the pinned tags with `docker build --target ffmpeg -f docker/Dockerfile .`.
+shipped in it; open an issue on the project's repository. The same build can be
+reproduced from the pinned tags with `docker build --target ffmpeg -f docker/Dockerfile .`
+(the Debian packages it links against are whatever the base image provides at build time).
 
 FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
 
 ## OpenH264
 
-- Version: 2.4.1 (git tag `v2.4.1`), built from source in `docker/Dockerfile`
-- Source: https://github.com/cisco/openh264/tree/v2.4.1
-- Licence: BSD 2-Clause, https://github.com/cisco/openh264/blob/v2.4.1/LICENSE
+- Version: 2.7.0 (git tag `v2.7.0`), built from source in `docker/Dockerfile`
+- Source: https://github.com/cisco/openh264/tree/v2.7.0
+- Licence: BSD 2-Clause, https://github.com/cisco/openh264/blob/v2.7.0/LICENSE
 
 Copyright (c) 2013, Cisco Systems. All rights reserved. Redistribution and use in source and
 binary forms, with or without modification, are permitted provided that the conditions of the
@@ -68,7 +69,7 @@ is a trademark of Bitstream, Inc.
 
 ## Debian packages
 
-The runtime image is based on `debian:bookworm-slim` and installs libva, libdrm,
+The runtime image is based on `debian:trixie-slim` and installs libva, libdrm,
 `intel-media-va-driver` (Debian main, MIT/BSD), `mesa-va-drivers` (MIT), dav1d (BSD-2),
 libwebp (BSD-3), FreeType (used under the FreeType Licence) and HarfBuzz (MIT). Their
 licences are in `/usr/share/doc/<package>/copyright` inside the image.
