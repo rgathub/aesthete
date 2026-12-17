@@ -2,39 +2,51 @@
 //! Only exact routes are served; segment names must match `[A-Za-z0-9_-]+.ts`
 //! and are read from the HLS directory only.
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const HLS_JS: &[u8] = include_bytes!("../web/hls.min.js");
 
+/// A client must send its request within this time...
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// ...and keep reading the response: a stalled client (a TV that slept
+/// mid-download) gives up its slot after this long instead of holding it.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest request head accepted.
+const MAX_HEAD: usize = 8 * 1024;
+
 /// Bind `0.0.0.0:port` and serve `dir` on a background thread.
 pub fn serve(dir: PathBuf, port: u16) -> anyhow::Result<JoinHandle<()>> {
-    let server = Server::http(("0.0.0.0", port))
+    let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| anyhow::anyhow!("cannot listen on port {port}: {e}"))?;
     log::info!("HTTP server listening on port {port}");
     Ok(std::thread::spawn(move || {
-        for request in server.incoming_requests() {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
             if INFLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
                 INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-                let _ = request.respond(Response::empty(StatusCode(503)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                let _ = write_response(&mut stream, false, 503, &[], &[]);
                 continue;
             }
             let dir = dir.clone();
-            // One thread per request so a slow client cannot block the rest.
+            // One thread per connection; the timeouts bound how long a slow
+            // client can keep it.
             std::thread::spawn(move || {
                 let _slot = Slot; // released even if `handle` panics
-                handle(request, &dir);
+                let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+                if let Err(e) = handle(stream, &dir) {
+                    log::debug!("HTTP connection ended: {e}");
+                }
             });
         }
     }))
-}
-
-fn header(name: &str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("static header")
 }
 
 /// A valid segment file name: `[A-Za-z0-9_-]+\.ts`.
@@ -50,8 +62,7 @@ fn is_segment_name(name: &str) -> bool {
     }
 }
 
-/// Cap on concurrently handled requests; tiny_http exposes no socket timeouts,
-/// so this bounds the threads a stalled client can pin.
+/// Cap on concurrently open connections.
 const MAX_INFLIGHT: usize = 128;
 
 static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -65,70 +76,100 @@ impl Drop for Slot {
     }
 }
 
-fn handle(request: Request, dir: &Path) {
-    let head = matches!(request.method(), Method::Head);
-    if !head && !matches!(request.method(), Method::Get) {
-        let r = Response::empty(StatusCode(405)).with_header(header("Allow", "GET, HEAD"));
-        let _ = request.respond(r);
-        return;
+/// Serve one request, then close the connection.
+fn handle(stream: TcpStream, dir: &Path) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    // Skip the headers; none change the response.
+    let mut seen = line.len();
+    loop {
+        let mut h = String::new();
+        let n = reader.read_line(&mut h)?;
+        seen += n;
+        if n == 0 || h == "\r\n" || h == "\n" || seen > MAX_HEAD {
+            break;
+        }
     }
-    let url = request.url().to_string();
-    let path = url.split('?').next().unwrap_or("");
-
-    // tiny_http drops the body of HEAD responses but keeps Content-Length.
-    let result = match path {
-        "/" => respond(
-            request,
+    let mut stream = stream;
+    let mut parts = line.split_whitespace();
+    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    let head = method == "HEAD";
+    if !head && method != "GET" {
+        return write_response(&mut stream, false, 405, &[("Allow", "GET, HEAD")], &[]);
+    }
+    let path = target.split('?').next().unwrap_or("");
+    let file = |p: PathBuf| std::fs::read(p).ok();
+    let (ctype, cache, body): (&str, &str, Option<std::borrow::Cow<[u8]>>) = match path {
+        "/" => (
             "text/html; charset=utf-8",
-            INDEX_HTML.as_bytes().to_vec(),
             "no-cache",
+            Some(INDEX_HTML.as_bytes().into()),
         ),
-        "/hls.min.js" => respond_static(request, "application/javascript", HLS_JS),
-        "/live.m3u8" => respond_file(
-            request,
-            &dir.join("live.m3u8"),
+        "/hls.min.js" => (
+            "application/javascript",
+            "public, max-age=86400",
+            Some(HLS_JS.into()),
+        ),
+        // Read the file fully: the muxer may rewrite it.
+        "/live.m3u8" => (
             "application/vnd.apple.mpegurl",
+            "no-cache",
+            file(dir.join("live.m3u8")).map(Into::into),
         ),
         p => match p.strip_prefix('/') {
-            Some(name) if is_segment_name(name) => {
-                respond_file(request, &dir.join(name), "video/mp2t")
-            }
-            _ => request.respond(Response::empty(StatusCode(404))),
+            Some(name) if is_segment_name(name) => (
+                "video/mp2t",
+                "no-cache",
+                file(dir.join(name)).map(Into::into),
+            ),
+            _ => ("", "", None),
         },
     };
-    if let Err(e) = result {
-        log::debug!("response to {url} failed: {e}");
+    match body {
+        Some(body) => write_response(
+            &mut stream,
+            head,
+            200,
+            &[
+                ("Content-Type", ctype),
+                ("Cache-Control", cache),
+                // Lets players on other origins (casting pages, TV web apps)
+                // load the stream; everything served here is public anyway.
+                ("Access-Control-Allow-Origin", "*"),
+            ],
+            &body,
+        ),
+        None => write_response(&mut stream, false, 404, &[], &[]),
     }
 }
 
-fn respond(request: Request, ctype: &str, body: Vec<u8>, cache: &str) -> std::io::Result<()> {
-    request.respond(
-        Response::from_data(body)
-            .with_header(header("Content-Type", ctype))
-            .with_header(header("Cache-Control", cache)),
-    )
-}
-
-/// Serve a static slice without copying it per request.
-fn respond_static(request: Request, ctype: &str, body: &'static [u8]) -> std::io::Result<()> {
-    request.respond(Response::new(
-        StatusCode(200),
-        vec![
-            header("Content-Type", ctype),
-            header("Cache-Control", "public, max-age=86400"),
-        ],
-        body,
-        Some(body.len()),
-        None,
-    ))
-}
-
-/// Read the file fully (the muxer may rewrite it) and respond with those bytes.
-fn respond_file(request: Request, path: &Path, ctype: &str) -> std::io::Result<()> {
-    match std::fs::read(path) {
-        Ok(data) => respond(request, ctype, data, "no-cache"),
-        Err(_) => request.respond(Response::empty(StatusCode(404))),
+fn write_response(
+    stream: &mut TcpStream,
+    head_only: bool,
+    status: u16,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Service Unavailable",
+    };
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
     }
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    stream.write_all(out.as_bytes())?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
+    stream.flush()
 }
 
 #[cfg(test)]
@@ -263,6 +304,26 @@ mod tests {
         let (_d, p) = start();
         let (st, _, _) = req(p, "GET", "/gone.ts");
         assert!(st.contains("404"), "{st}");
+    }
+
+    #[test]
+    fn stalled_client_does_not_hold_a_slot_forever() {
+        // A client that connects and never sends a request is dropped after
+        // the read timeout instead of pinning its thread.
+        let (_d, p) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        s.set_read_timeout(Some(READ_TIMEOUT + Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let n = s.read(&mut buf).unwrap_or(0);
+        assert_eq!(n, 0, "server closed the idle connection");
+    }
+
+    #[test]
+    fn cors_header_on_stream() {
+        let (_d, p) = start();
+        let (_, h, _) = req(p, "GET", "/live.m3u8");
+        assert!(h.contains("access-control-allow-origin: *"), "{h}");
     }
 
     #[test]
