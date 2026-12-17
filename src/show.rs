@@ -2,7 +2,8 @@
 //! time, skip failures, rescan at the end of every pass.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use ffmpeg_next::{ChannelLayout, format, frame};
@@ -82,9 +83,20 @@ fn run_inner(
     open: &Opener,
 ) -> anyhow::Result<Sink> {
     let mut show = Show::new(cfg, sink, clock);
-    let mut rng = rand::rng();
+    let mut scanner = Scanner::start(cfg);
+    let mut last: Option<PathBuf> = None;
     loop {
-        let items = order(scan(cfg), cfg, &mut rng);
+        let mut items = loop {
+            if let Some(items) = scanner.wait(SCAN_WAIT) {
+                break items;
+            }
+            // A slow scan (big library, network share): keep the stream
+            // alive instead of stalling it.
+            log::info!("still scanning {}", cfg.media.display());
+            let mut src = placeholder(cfg, "Scanning media…", 1);
+            show.play(src.as_mut())?;
+            show.align_audio()?;
+        };
         if items.is_empty() {
             log::warn!(
                 "no media found in {}; showing placeholder for {} s",
@@ -97,8 +109,12 @@ fn run_inner(
             let mut src = placeholder(cfg, "No media found", EMPTY_RESCAN_SECS);
             show.play(src.as_mut())?;
             show.align_audio()?;
+            scanner = Scanner::start(cfg);
             continue;
         }
+        avoid_repeat(&mut items, last.as_deref(), cfg.shuffle);
+        // Scan for the next pass while this one plays.
+        scanner = Scanner::start(cfg);
         log::info!("starting a pass over {} items", items.len());
         let pass_start = show.video_frames;
         let count = items.len();
@@ -114,7 +130,10 @@ fn run_inner(
             let result = open(item, cfg, &caption).and_then(|mut src| show.play(src.as_mut()));
             show.align_audio()?;
             let ev = match result {
-                Ok(()) => Event::Played(&item.path),
+                Ok(()) => {
+                    last = Some(item.path.clone());
+                    Event::Played(&item.path)
+                }
                 Err(e) if e.downcast_ref::<SinkFailed>().is_some() => return Err(e),
                 Err(e) => {
                     let msg = format!("skipping {}: {e:#}", item.path.display());
@@ -143,7 +162,54 @@ fn run_inner(
             let mut src = placeholder(cfg, "No playable media", EMPTY_RESCAN_SECS);
             show.play(src.as_mut())?;
             show.align_audio()?;
+            // The scan started with this pass is older than the wait.
+            scanner = Scanner::start(cfg);
         }
+    }
+}
+
+/// How long the show waits for a scan before showing a 1 s "Scanning"
+/// slide; well inside the one segment of lead the output has.
+const SCAN_WAIT: Duration = Duration::from_millis(500);
+
+/// One scan-and-order running on its own thread, so a slow walk of a big
+/// or networked library never stalls the stream.
+struct Scanner {
+    rx: mpsc::Receiver<Vec<Item>>,
+    done: Option<Vec<Item>>,
+}
+
+impl Scanner {
+    fn start(cfg: &Config) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            let items = order(scan(&cfg), &cfg, &mut rand::rng());
+            let _ = tx.send(items); // dropped if a newer scan replaced this one
+        });
+        Scanner { rx, done: None }
+    }
+
+    /// The scan's result, waiting up to `limit` for it.
+    fn wait(&mut self, limit: Duration) -> Option<Vec<Item>> {
+        if self.done.is_none() {
+            match self.rx.recv_timeout(limit) {
+                Ok(items) => self.done = Some(items),
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                // The scan thread panicked: treat it as an empty folder.
+                Err(mpsc::RecvTimeoutError::Disconnected) => self.done = Some(Vec::new()),
+            }
+        }
+        self.done.take()
+    }
+}
+
+/// With shuffle on, keep the item that just played from playing again
+/// first in the next pass.
+fn avoid_repeat(items: &mut [Item], last: Option<&Path>, shuffle: bool) {
+    if shuffle && items.len() > 1 && last.is_some_and(|l| items[0].path == l) {
+        let n = items.len();
+        items.swap(0, n - 1);
     }
 }
 
@@ -676,6 +742,45 @@ mod tests {
         );
         assert_eq!(o.skipped, std::slice::from_ref(&b));
         assert!(o.messages[0].contains(&*b.to_string_lossy()));
+    }
+
+    #[test]
+    fn shuffle_never_repeats_the_last_item_first() {
+        let item = |n: &str| Item {
+            path: PathBuf::from(n),
+            kind: crate::scanner::Kind::Picture,
+        };
+        let mut v = vec![item("a"), item("b"), item("c")];
+        avoid_repeat(&mut v, Some(Path::new("a")), true);
+        assert_ne!(v[0].path, Path::new("a"));
+        assert_eq!(v.len(), 3);
+        let mut v = vec![item("a"), item("b")];
+        avoid_repeat(&mut v, Some(Path::new("a")), false);
+        assert_eq!(v[0].path, Path::new("a"), "sorted order is left alone");
+        let mut v = vec![item("a")];
+        avoid_repeat(&mut v, Some(Path::new("a")), true);
+        assert_eq!(v[0].path, Path::new("a"), "nothing to swap with");
+    }
+
+    #[test]
+    fn slow_scan_keeps_waiting_without_a_result() {
+        let (tx, rx) = mpsc::channel();
+        let mut s = Scanner { rx, done: None };
+        assert!(s.wait(Duration::from_millis(10)).is_none());
+        tx.send(vec![]).unwrap();
+        assert_eq!(s.wait(Duration::from_millis(10)), Some(vec![]));
+        drop(tx);
+        let (tx2, rx2) = mpsc::channel::<Vec<Item>>();
+        drop(tx2);
+        let mut s = Scanner {
+            rx: rx2,
+            done: None,
+        };
+        assert_eq!(
+            s.wait(Duration::from_millis(10)),
+            Some(vec![]),
+            "dead scan = empty"
+        );
     }
 
     #[test]

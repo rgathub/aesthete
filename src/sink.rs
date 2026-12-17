@@ -68,7 +68,10 @@ impl Sink {
         opts.set("hls_list_size", "6");
         opts.set(
             "hls_flags",
-            "delete_segments+independent_segments+temp_file",
+            // discont_start: a restarted process begins its timestamps at 0
+            // again while the sequence continues; the discontinuity tag tells
+            // players already watching to expect the jump instead of stalling.
+            "delete_segments+independent_segments+temp_file+discont_start",
         );
         opts.set("hls_segment_type", "mpegts");
         // Start the media sequence (and segment numbers) at the Unix time in
@@ -313,6 +316,11 @@ mod tests {
         assert_eq!(enc.name, "libopenh264");
         let dir = run_sink(&enc);
         check_output(dir.path());
+        let m3u8 = std::fs::read_to_string(dir.path().join("live.m3u8")).unwrap();
+        assert!(
+            m3u8.contains("#EXT-X-DISCONTINUITY"),
+            "a new run is marked as a discontinuity:\n{m3u8}"
+        );
     }
 
     fn media_sequence(dir: &Path) -> u64 {

@@ -21,7 +21,8 @@ fn main() -> anyhow::Result<()> {
         .nth(1)
         .is_some_and(|a| a == "--healthcheck")
     {
-        let fresh = watchdog::is_fresh(&config::hls_dir_from_env().join("live.m3u8"), STALE_AFTER);
+        let dir = config::healthcheck_dir(Path::new(config::HLS_DIR_NOTE));
+        let fresh = watchdog::is_fresh(&dir.join("live.m3u8"), STALE_AFTER);
         std::process::exit(if fresh { 0 } else { 1 });
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -36,6 +37,9 @@ fn main() -> anyhow::Result<()> {
 
     let enc = encoder::choose(&config)?;
     let dir = hls_dir(&config.hls_dir)?;
+    if let Err(e) = std::fs::write(config::HLS_DIR_NOTE, dir.to_string_lossy().as_bytes()) {
+        log::warn!("cannot note the segment folder for the healthcheck: {e}");
+    }
     let sink = sink::Sink::open(&dir, &config, &enc)?;
     server::serve(dir.clone(), config.port)?;
     watchdog::spawn(dir, STALE_AFTER);

@@ -10,6 +10,7 @@ use std::path::Path;
 use anyhow::{Context as _, bail};
 use ffmpeg::{ChannelLayout, Rational, codec, filter, format, frame, media};
 use ffmpeg_next as ffmpeg;
+use ffmpeg_next::Rescale;
 
 use crate::config::Config;
 use crate::scanner::{Item, Kind};
@@ -19,6 +20,9 @@ const RATE: usize = 48_000;
 const CHUNK: usize = 1024;
 /// Upper bound on the output-size frames kept for an animated picture.
 const MAX_PICTURE_BYTES: usize = 256 << 20;
+/// Largest picture decoded, in pixels: 100 MP covers 48 MP phone photos and
+/// big panoramas; larger files are skipped instead of exhausting memory.
+const MAX_PICTURE_PIXELS: i64 = 100_000_000;
 
 pub enum Chunk {
     Video(frame::Video),
@@ -242,6 +246,69 @@ fn stream_matrix(st: &format::stream::Stream) -> Option<[i32; 9]> {
     }
 }
 
+/// The EXIF orientation tag of a picture file, for formats FFmpeg does not
+/// report rotation for: JPEG, TIFF/DNG, PNG (eXIf) and WebP (EXIF chunk).
+/// Reads only the first 256 KB unless the format keeps metadata after the
+/// pixels (PNG, WebP), and never more than 64 MB.
+fn file_orientation(path: &Path) -> Option<u16> {
+    use std::io::Read;
+    const HEAD: u64 = 256 * 1024;
+    const MAX: u64 = 64 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut data = Vec::new();
+    (&mut file).take(HEAD).read_to_end(&mut data).ok()?;
+    if let Some(o) = exif_orientation(&data) {
+        return Some(o);
+    }
+    let tail_metadata = data.starts_with(b"\x89PNG") || (data.get(8..12) == Some(b"WEBP"));
+    if tail_metadata && data.len() as u64 == HEAD {
+        file.take(MAX - HEAD).read_to_end(&mut data).ok()?;
+        return exif_orientation(&data);
+    }
+    None
+}
+
+/// Orientation from a whole or partial picture file's bytes.
+fn exif_orientation(data: &[u8]) -> Option<u16> {
+    // EXIF payloads in PNG/WebP sometimes keep the JPEG "Exif\0\0" prefix.
+    let tiff = |b: &[u8]| tiff_orientation(b.strip_prefix(b"Exif\0\0").unwrap_or(b));
+    match data.get(..4)? {
+        [0xFF, 0xD8, ..] => jpeg_exif_orientation(data),
+        b"II*\0" | b"MM\0*" => tiff_orientation(data),
+        [0x89, b'P', b'N', b'G'] => {
+            // Chunks: length (BE u32), type, data, CRC.
+            let mut i = 8;
+            while i + 8 <= data.len() {
+                let len = u32::from_be_bytes(data[i..i + 4].try_into().ok()?) as usize;
+                let kind = &data[i + 4..i + 8];
+                let body = data.get(i + 8..(i + 8).checked_add(len)?)?;
+                if kind == b"eXIf" {
+                    return tiff(body);
+                }
+                if kind == b"IEND" {
+                    return None;
+                }
+                i += 12 + len;
+            }
+            None
+        }
+        b"RIFF" if data.get(8..12) == Some(b"WEBP") => {
+            // Chunks: FourCC, length (LE u32), data padded to even length.
+            let mut i = 12;
+            while i + 8 <= data.len() {
+                let len = u32::from_le_bytes(data[i + 4..i + 8].try_into().ok()?) as usize;
+                let body = data.get(i + 8..(i + 8).checked_add(len)?)?;
+                if &data[i..i + 4] == b"EXIF" {
+                    return tiff(body);
+                }
+                i += 8 + len + (len & 1);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Orientation tag (0x0112) of a JPEG's EXIF block, if any.
 fn jpeg_exif_orientation(data: &[u8]) -> Option<u16> {
     if data.get(..2)? != [0xFF, 0xD8] {
@@ -350,6 +417,10 @@ fn video_graph(f: &frame::Video, tb: Rational, chain: &str) -> anyhow::Result<fi
 fn fit_chain(cfg: &Config, o: Orientation, fps: Option<f64>, caption: Option<&str>) -> String {
     let (w, h) = (cfg.width, cfg.height);
     let mut parts: Vec<String> = Vec::new();
+    // Make pixels square first: DVD/DV/HDV video stores 16:9 pictures in
+    // narrower frames (e.g. 720x576 at SAR 64/45), and the fit below works
+    // on stored pixels, so without this they come out squeezed.
+    parts.push("scale=trunc(iw*sar/2)*2:ih,setsar=1".into());
     if !o.filters.is_empty() {
         parts.push(o.filters.to_string());
     }
@@ -507,6 +578,41 @@ impl Fitter {
 }
 
 impl PictureSource {
+    /// One already-decoded picture (an assembled HEIF grid), fitted and held
+    /// for the delay.
+    fn single(
+        full: frame::Video,
+        matrix: Option<[i32; 9]>,
+        cfg: &Config,
+        caption: &dyn Fn(Option<(u32, u32)>) -> Option<String>,
+    ) -> anyhow::Result<FramesSource> {
+        let orient = matrix
+            .map(|m| Orientation::from_matrix(&m))
+            .unwrap_or_default();
+        let size = Some(orient.display_size(full.width(), full.height()));
+        let text = caption(size);
+        let mut fitter = Fitter {
+            tb: Rational::new(1, 25),
+            chain: fit_chain(cfg, orient, None, text.as_deref()),
+            graph: None,
+            n: 0,
+        };
+        let mut frames = Vec::new();
+        if let Some(o) = fitter.fit(full)? {
+            frames.push((o, 0.0));
+        }
+        if let Some((mut g, _)) = fitter.graph.take() {
+            g.get("in").unwrap().source().flush()?;
+            drain_video_sink(&mut g, |o| frames.push((o, 0.0)))?;
+        }
+        frames.truncate(1);
+        if frames.is_empty() {
+            bail!("picture decoded to no frames");
+        }
+        let total = (cfg.delay.as_secs_f64() * cfg.fps as f64).round() as usize;
+        Ok(FramesSource::new(frames, total.max(1), cfg.fps, size))
+    }
+
     /// Decode, fit and keep frames until their durations cover the delay or
     /// they would exceed `max_bytes`; what was kept is looped.
     fn open(
@@ -516,6 +622,9 @@ impl PictureSource {
         max_bytes: usize,
     ) -> anyhow::Result<FramesSource> {
         let mut ictx = format::input(&path)?;
+        if let Some((full, matrix)) = tile_grid_picture(&mut ictx)? {
+            return Self::single(full, matrix, cfg, caption);
+        }
         let st = ictx
             .streams()
             .best(media::Type::Video)
@@ -523,9 +632,17 @@ impl PictureSource {
         let idx = st.index();
         let tb = st.time_base();
         let st_matrix = stream_matrix(&st);
-        let mut dec = codec::context::Context::from_parameters(st.parameters())?
-            .decoder()
-            .video()?;
+        let mut ctx = codec::context::Context::from_parameters(st.parameters())?;
+        // Refuse pictures too big to decode safely (a 20000x20000 PNG needs
+        // over 1.5 GB): first from the header, and FFmpeg checks again
+        // before allocating in case the header had no size.
+        // SAFETY: plain field reads/writes on a context not yet opened.
+        let (w, h) = unsafe { ((*ctx.as_ptr()).width as i64, (*ctx.as_ptr()).height as i64) };
+        if w * h > MAX_PICTURE_PIXELS {
+            bail!("picture of {w}x{h} is too large (limit {MAX_PICTURE_PIXELS} pixels)");
+        }
+        unsafe { (*ctx.as_mut_ptr()).max_pixels = MAX_PICTURE_PIXELS };
+        let mut dec = ctx.decoder().video()?;
         let secs = |ts: i64| ts as f64 * tb.numerator() as f64 / tb.denominator().max(1) as f64;
         let delay = cfg.delay.as_secs_f64();
         let frame_bytes = (cfg.width as usize * cfg.height as usize * 3)
@@ -551,9 +668,7 @@ impl PictureSource {
             if fitter.is_none() {
                 let orient = match frame_matrix(&f).or(st_matrix) {
                     Some(m) => Orientation::from_matrix(&m),
-                    None => std::fs::read(path)
-                        .ok()
-                        .and_then(|d| jpeg_exif_orientation(&d))
+                    None => file_orientation(path)
                         .map(Orientation::from_exif)
                         .unwrap_or_default(),
                 };
@@ -687,6 +802,160 @@ impl PictureSource {
     }
 }
 
+// ---------------------------------------------------------------- HEIF grids
+
+/// HEIF/HEIC photos (every iPhone photo) store the picture as a grid of
+/// separately coded tiles, which FFmpeg exposes as a tile-grid stream
+/// group. Decode every tile and assemble the cropped picture as yuv420p,
+/// with the first tile's display matrix (rotation) if it has one. `None`
+/// when the file has no tile grid.
+fn tile_grid_picture(
+    ictx: &mut format::context::Input,
+) -> anyhow::Result<Option<(frame::Video, Option<[i32; 9]>)>> {
+    use ffmpeg::ffi;
+    struct Grid {
+        tiles: Vec<(usize, i32, i32)>, // stream index, x, y on the canvas
+        crop: (i32, i32, i32, i32),    // x, y, width, height
+    }
+    // SAFETY: the format context and its stream groups are valid while
+    // `ictx` lives; counts bound every array read.
+    let grid = unsafe {
+        let fc = ictx.as_ptr();
+        let mut found = None;
+        for g in 0..(*fc).nb_stream_groups as usize {
+            let sg = *(*fc).stream_groups.add(g);
+            if (*sg).type_ != ffi::AVStreamGroupParamsType::AV_STREAM_GROUP_PARAMS_TILE_GRID {
+                continue;
+            }
+            let tg = (*sg).params.tile_grid;
+            let mut tiles = Vec::new();
+            for t in 0..(*tg).nb_tiles as usize {
+                let off = *(*tg).offsets.add(t);
+                if off.idx >= (*sg).nb_streams {
+                    continue;
+                }
+                let st = *(*sg).streams.add(off.idx as usize);
+                tiles.push(((*st).index as usize, off.horizontal, off.vertical));
+            }
+            found = Some(Grid {
+                tiles,
+                crop: (
+                    (*tg).horizontal_offset,
+                    (*tg).vertical_offset,
+                    (*tg).width,
+                    (*tg).height,
+                ),
+            });
+            break;
+        }
+        found
+    };
+    let Some(grid) = grid else { return Ok(None) };
+    let (cx, cy, cw, ch) = grid.crop;
+    if cw <= 0 || ch <= 0 || grid.tiles.is_empty() {
+        bail!("empty HEIF tile grid");
+    }
+    if cw as i64 * ch as i64 > MAX_PICTURE_PIXELS {
+        bail!("HEIF grid of {cw}x{ch} is too large");
+    }
+    let matrix = ictx
+        .stream(grid.tiles[0].0)
+        .and_then(|st| stream_matrix(&st));
+    let mut decoders = std::collections::HashMap::new();
+    for &(i, x, y) in &grid.tiles {
+        let st = ictx.stream(i).context("missing tile stream")?;
+        let dec = codec::context::Context::from_parameters(st.parameters())?
+            .decoder()
+            .video()?;
+        decoders.insert(i, (dec, x, y, st.time_base()));
+    }
+    let mut canvas = black_frame(cw as u32, ch as u32);
+    let mut placed = std::collections::HashSet::new();
+    let mut frames: Vec<(frame::Video, i32, i32, Rational)> = Vec::new();
+    for (s, pkt) in ictx.packets() {
+        let i = s.index();
+        let Some((dec, x, y, tb)) = decoders.get_mut(&i) else {
+            continue;
+        };
+        dec.send_packet(&pkt).context("decoding picture tile")?;
+        let mut f = frame::Video::empty();
+        if dec.receive_frame(&mut f).is_ok() && placed.insert(i) {
+            frames.push((f, *x, *y, *tb));
+        }
+    }
+    for (i, (dec, x, y, tb)) in decoders.iter_mut() {
+        if placed.contains(i) {
+            continue;
+        }
+        dec.send_eof()?;
+        let mut f = frame::Video::empty();
+        if dec.receive_frame(&mut f).is_ok() && placed.insert(*i) {
+            frames.push((f, *x, *y, *tb));
+        }
+    }
+    for (f, x, y, tb) in frames {
+        let f = to_yuv420p(f, tb)?;
+        blit(&mut canvas, &f, x - cx, y - cy);
+    }
+    if placed.is_empty() {
+        bail!("no HEIF tile decoded");
+    }
+    if placed.len() < grid.tiles.len() {
+        log::debug!(
+            "{} of {} HEIF tiles decoded",
+            placed.len(),
+            grid.tiles.len()
+        );
+    }
+    canvas.set_pts(Some(0));
+    Ok(Some((canvas, matrix)))
+}
+
+/// `f` as 8-bit yuv420p (tiles may be 10-bit or full-range).
+fn to_yuv420p(f: frame::Video, tb: Rational) -> anyhow::Result<frame::Video> {
+    if f.format() == format::Pixel::YUV420P {
+        return Ok(f);
+    }
+    let mut f = f;
+    f.set_pts(Some(0));
+    let mut g = video_graph(&f, tb, "scale=out_range=tv,format=yuv420p")?;
+    g.get("in").unwrap().source().add(&f)?;
+    g.get("in").unwrap().source().flush()?;
+    let mut out = None;
+    drain_video_sink(&mut g, |o| out = Some(o))?;
+    out.context("converting a picture tile")
+}
+
+/// Copy yuv420p `src` into yuv420p `dst` with its top-left at (x, y),
+/// clipped to `dst`.
+fn blit(dst: &mut frame::Video, src: &frame::Video, x: i32, y: i32) {
+    for p in 0..3 {
+        let sh = if p == 0 { 0 } else { 1 };
+        let (dx, dy) = (x >> sh, y >> sh);
+        let (sw, shh) = (
+            (src.width() as i32 + sh) >> sh,
+            (src.height() as i32 + sh) >> sh,
+        );
+        let (dw, dh) = (
+            (dst.width() as i32 + sh) >> sh,
+            (dst.height() as i32 + sh) >> sh,
+        );
+        let x0 = dx.max(0);
+        let x1 = (dx + sw).min(dw);
+        if x1 <= x0 {
+            continue;
+        }
+        let (ss, ds) = (src.stride(p), dst.stride(p));
+        for row in dy.max(0)..(dy + shh).min(dh) {
+            let sr = (row - dy) as usize * ss + (x0 - dx) as usize;
+            let dr = row as usize * ds + x0 as usize;
+            let n = (x1 - x0) as usize;
+            let line = src.data(p)[sr..sr + n].to_vec();
+            dst.data_mut(p)[dr..dr + n].copy_from_slice(&line);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- videos
 
 struct AudioIn {
@@ -694,7 +963,26 @@ struct AudioIn {
     tb: Rational,
     dec: ffmpeg::decoder::Audio,
     graph: Option<filter::Graph>,
+    /// Rate, sample format and layout the graph was built for.
+    shape: Option<AudioShape>,
+    /// Whether the backlog cap already dropped audio in this item.
+    dropped: bool,
 }
+
+type AudioShape = (u32, i32, String);
+
+fn audio_shape(f: &frame::Audio) -> AudioShape {
+    (
+        f.rate(),
+        ffmpeg::ffi::AVSampleFormat::from(f.format()) as i32,
+        layout_name(f),
+    )
+}
+
+/// Decoded audio held while waiting for video: about 10 s. More than that
+/// means the file's audio runs far ahead of (or past) its video; the oldest
+/// is dropped so memory stays bounded.
+const MAX_PENDING_CHUNKS: usize = 10 * RATE / CHUNK;
 
 struct VideoSource {
     ictx: format::context::Input,
@@ -741,6 +1029,8 @@ impl VideoSource {
                         tb: ast.time_base(),
                         dec,
                         graph: None,
+                        shape: None,
+                        dropped: false,
                     }),
                     Err(e) => {
                         log::warn!(
@@ -824,9 +1114,32 @@ impl VideoSource {
         let Some(a) = self.audio.as_mut() else {
             return Ok(());
         };
+        if let (Some(f), Some(shape)) = (f, a.shape.as_ref())
+            && *shape != audio_shape(f)
+        {
+            // The sound format changed mid-file (5.1 to stereo at an ad
+            // break, joined clips): finish the old graph, then build a new
+            // one starting at this frame's time.
+            log::debug!("audio format changed; rebuilding the audio filter");
+            self.filter_audio(None)?;
+            let a = self.audio.as_mut().unwrap();
+            a.graph = None;
+            a.shape = None;
+            let ts = f.timestamp().or(f.pts()).unwrap_or(0);
+            let first = Rational::new(1, RATE as i32);
+            let first_pts = ts.rescale(a.tb, first);
+            a.graph = Some(audio_graph(f, a.tb, first_pts)?);
+            a.shape = Some(audio_shape(f));
+        }
+        let a = self.audio.as_mut().unwrap();
         if a.graph.is_none() {
             let Some(f) = f else { return Ok(()) };
-            a.graph = Some(audio_graph(f, a.tb, self.start)?);
+            a.graph = Some(audio_graph(
+                f,
+                a.tb,
+                (self.start * RATE as f64).round() as i64,
+            )?);
+            a.shape = Some(audio_shape(f));
         }
         let g = a.graph.as_mut().unwrap();
         match f {
@@ -858,6 +1171,15 @@ impl VideoSource {
                 Err(e) if is_again(&e) => break,
                 Err(e) => return Err(e.into()),
             }
+        }
+        let over = self.gate.pending.len().saturating_sub(MAX_PENDING_CHUNKS);
+        if over > 0 {
+            let a = self.audio.as_mut().unwrap();
+            if !a.dropped {
+                log::warn!("audio runs more than 10 s ahead of video; dropping the excess");
+                a.dropped = true;
+            }
+            self.gate.pending.drain(..over);
         }
         Ok(())
     }
@@ -938,16 +1260,12 @@ impl VideoSource {
     }
 }
 
-fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<filter::Graph> {
-    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 {
-        Rational::new(1, f.rate() as i32)
-    } else {
-        tb
-    };
+/// A channel layout as FFmpeg names it ("stereo", "5.1(side)", "3c").
+fn layout_name(f: &frame::Audio) -> String {
     let mut buf = [0 as std::ffi::c_char; 128];
     // SAFETY: ch_layout of a decoded frame is valid; buf is large enough and
     // NUL-terminated by av_channel_layout_describe.
-    let layout = unsafe {
+    unsafe {
         let r = ffmpeg::ffi::av_channel_layout_describe(
             &(*f.as_ptr()).ch_layout,
             buf.as_mut_ptr(),
@@ -958,7 +1276,17 @@ fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<fil
         } else {
             CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
         }
+    }
+}
+
+/// `first_pts` is where the item's audio should start, in 1/48000 s.
+fn audio_graph(f: &frame::Audio, tb: Rational, first_pts: i64) -> anyhow::Result<filter::Graph> {
+    let tb = if tb.numerator() <= 0 || tb.denominator() <= 0 {
+        Rational::new(1, f.rate() as i32)
+    } else {
+        tb
     };
+    let layout = layout_name(f);
     let args = format!(
         "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
         tb.numerator(),
@@ -981,8 +1309,7 @@ fn audio_graph(f: &frame::Audio, tb: Rational, start: f64) -> anyhow::Result<fil
     g.output("in", 0)?
         .input("out", 0)?
         .parse(&format!(
-            "aresample=48000:async=1:first_pts={},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo",
-            (start * RATE as f64).round() as i64
+            "aresample=48000:async=1:first_pts={first_pts},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         ))?;
     g.validate()?;
     g.get("out").unwrap().sink().set_frame_size(CHUNK as u32);
@@ -1020,6 +1347,92 @@ mod tests {
     const W: u32 = 320;
     const H: u32 = 180;
     const FPS: u32 = 10;
+
+    /// Runs one solid white frame of `w`x`h` at `sar` through the fit chain
+    /// and returns the output frame.
+    fn fit_one(w: u32, h: u32, sar: (i32, i32)) -> frame::Video {
+        ffmpeg::init().unwrap();
+        let c = cfg(1);
+        let mut f = frame::Video::new(format::Pixel::YUV420P, w, h);
+        f.data_mut(0).fill(235);
+        f.data_mut(1).fill(128);
+        f.data_mut(2).fill(128);
+        // SAFETY: plain field write on a frame we own.
+        unsafe {
+            (*f.as_mut_ptr()).sample_aspect_ratio = ffmpeg::ffi::AVRational {
+                num: sar.0,
+                den: sar.1,
+            };
+        }
+        f.set_pts(Some(0));
+        let o = Orientation::from_exif(1);
+        let mut g = video_graph(&f, Rational::new(1, 25), &fit_chain(&c, o, None, None)).unwrap();
+        g.get("in").unwrap().source().add(&f).unwrap();
+        g.get("in").unwrap().source().flush().unwrap();
+        let mut out = None;
+        drain_video_sink(&mut g, |v| out = Some(v)).unwrap();
+        out.unwrap()
+    }
+
+    fn luma(f: &frame::Video, x: usize, y: usize) -> u8 {
+        f.data(0)[y * f.stride(0) + x]
+    }
+
+    #[test]
+    fn huge_picture_is_skipped_not_decoded() {
+        // A 12000x9000 PNG (108 MP) is over the limit; it is refused from its
+        // header, before 160+ MB of pixels are decoded.
+        let dir = tempfile::tempdir().unwrap();
+        let path = p(dir.path(), "huge.png");
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=12000x9000",
+            "-frames:v",
+            "1",
+            &path,
+        ]);
+        let e = open(&item(&path, Kind::Picture), &cfg(1), &|_| None)
+            .err()
+            .expect("huge picture refused");
+        assert!(format!("{e:#}").contains("too large"), "{e:#}");
+    }
+
+    #[test]
+    fn heic_tile_grid_is_assembled() {
+        // testdata/grid.heic: 1024x512, left half black, right half white,
+        // stored as a 4x2 grid of 256x256 HEVC tiles (made with libheif's
+        // heif-enc --cut-tiles 256, as iPhones store photos).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grid.heic");
+        let d = drain(open(&item(path, Kind::Picture), &cfg(1), &|_| None).unwrap()).unwrap();
+        let f = &d.video[0];
+        let mid = (H / 2) as usize;
+        assert!(luma(f, 10, mid) < 60, "left half is black");
+        assert!(
+            luma(f, (W - 10) as usize, mid) > 180,
+            "right half is white: whole grid shown"
+        );
+        // 2:1 in a 16:9 frame: bars above and below, none at the sides.
+        assert!(
+            luma(f, (W - 10) as usize, 2) < 40,
+            "letterboxed, not cropped"
+        );
+    }
+
+    #[test]
+    fn non_square_pixels_are_shown_at_their_real_shape() {
+        // 720x576 at SAR 64/45 is a 16:9 picture: it must fill a 16:9 output.
+        let out = fit_one(720, 576, (64, 45));
+        assert_eq!((out.width(), out.height()), (W, H));
+        assert!(
+            luma(&out, 2, (H / 2) as usize) > 200,
+            "no side bars for 16:9"
+        );
+        // The same frame with square pixels is 5:4 and gets side bars.
+        let out = fit_one(720, 576, (1, 1));
+        assert!(luma(&out, 2, (H / 2) as usize) < 40, "5:4 has side bars");
+    }
 
     fn cfg(delay: u64) -> Config {
         Config {
@@ -1163,6 +1576,57 @@ mod tests {
     }
 
     #[test]
+    fn audio_format_change_mid_file_keeps_playing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, out) = (
+            p(dir.path(), "a.ts"),
+            p(dir.path(), "b.ts"),
+            p(dir.path(), "ab.ts"),
+        );
+        for (path, rate, ch, off) in [(&a, "44100", "1", "0"), (&b, "48000", "2", "2")] {
+            ff(&[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x90:r=30:d=2",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=f=440:r={rate}:d=2"),
+                "-ac",
+                ch,
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "mp2",
+                "-output_ts_offset",
+                off,
+                "-f",
+                "mpegts",
+                path,
+            ]);
+        }
+        // Byte-joined transport streams: the second half switches from mono
+        // 44.1 kHz to stereo 48 kHz without a new file header.
+        let mut joined = std::fs::read(&a).unwrap();
+        joined.extend(std::fs::read(&b).unwrap());
+        std::fs::write(&out, joined).unwrap();
+        let d = drain(open(&item(&out, Kind::Video), &cfg(5), &|_| None).unwrap()).unwrap();
+        let frames = 4 * FPS as usize; // two 2 s halves
+        assert!(
+            d.video.len() + 2 >= frames,
+            "both halves played: {} of {frames} frames",
+            d.video.len()
+        );
+        let want = d.video.len() * ONE_FRAME;
+        assert!(
+            d.audio_samples.abs_diff(want) <= ONE_FRAME,
+            "audio {} vs {want}",
+            d.audio_samples
+        );
+    }
+
+    #[test]
     fn video_with_audio_is_resampled_and_aligned() {
         let dir = tempfile::tempdir().unwrap();
         let path = p(dir.path(), "av.mkv");
@@ -1211,6 +1675,69 @@ mod tests {
         out.extend_from_slice(&payload);
         out.extend_from_slice(&jpeg[2..]);
         out
+    }
+
+    /// A little-endian TIFF header with one IFD entry: orientation = `o`.
+    fn tiff_with_orientation(o: u16) -> Vec<u8> {
+        let mut t = b"II*\0".to_vec();
+        t.extend(8u32.to_le_bytes()); // IFD at 8
+        t.extend(1u16.to_le_bytes()); // one entry
+        t.extend(0x0112u16.to_le_bytes()); // Orientation
+        t.extend(3u16.to_le_bytes()); // SHORT
+        t.extend(1u32.to_le_bytes()); // count
+        t.extend(o.to_le_bytes());
+        t.extend([0, 0]);
+        t.extend(0u32.to_le_bytes()); // no next IFD
+        t
+    }
+
+    #[test]
+    fn orientation_read_from_tiff_png_and_webp() {
+        let tiff = tiff_with_orientation(6);
+        assert_eq!(exif_orientation(&tiff), Some(6), "TIFF/DNG");
+
+        let chunk = |kind: &[u8], body: &[u8]| {
+            let mut c = (body.len() as u32).to_be_bytes().to_vec();
+            c.extend(kind);
+            c.extend(body);
+            c.extend([0, 0, 0, 0]); // CRC (not checked)
+            c
+        };
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(chunk(b"IHDR", &[0; 13]));
+        png.extend(chunk(b"IDAT", &[0; 5]));
+        png.extend(chunk(b"eXIf", &tiff));
+        png.extend(chunk(b"IEND", &[]));
+        assert_eq!(exif_orientation(&png), Some(6), "PNG eXIf after the pixels");
+
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend(tiff_with_orientation(8));
+        let mut body = b"WEBP".to_vec();
+        for (fourcc, data) in [(&b"VP8 "[..], &[0u8; 3][..]), (b"EXIF", &exif[..])] {
+            body.extend(fourcc);
+            body.extend((data.len() as u32).to_le_bytes());
+            body.extend(data);
+            if data.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+        let mut webp = b"RIFF".to_vec();
+        webp.extend((body.len() as u32).to_le_bytes());
+        webp.extend(body);
+        assert_eq!(
+            exif_orientation(&webp),
+            Some(8),
+            "WebP EXIF, odd chunk padded"
+        );
+
+        // Truncated or bogus input never panics.
+        for n in 0..png.len() {
+            let _ = exif_orientation(&png[..n]);
+        }
+        for n in 0..webp.len() {
+            let _ = exif_orientation(&webp[..n]);
+        }
+        assert_eq!(exif_orientation(b"GIF89a"), None);
     }
 
     #[test]
