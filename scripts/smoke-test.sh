@@ -27,7 +27,6 @@ docker run --rm -v "$MEDIA:/out" --entrypoint bash "$DEV_IMAGE" -c '
     chmod -R a+rwX /out'
 
 docker run -d --name "$NAME" -p "$PORT:8080" \
-    --tmpfs /tmp/hls:mode=1777,size=64m \
     -v "$MEDIA:/media:ro" -e ENCODER=software -e DELAY=3 \
     --health-interval=5s --health-start-period=20s \
     "$IMAGE" >/dev/null

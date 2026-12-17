@@ -85,7 +85,6 @@ or the equivalent command below). Settings that must be present:
 |---------|-------|
 | Port | `8080` → container `8080` |
 | Path | host `/mnt/user/media` (your share, absolute) → container `/media`, read-only |
-| Extra parameters | `--tmpfs /tmp/hls:mode=1777,size=64m` (the live segments; `mode=1777` is required, the container runs as non-root) |
 | Intel/AMD GPU | Extra parameters `--device=/dev/dri` (add `--group-add <gid>` if `stat -c %g /dev/dri/renderD128` is not in the image's `video`/`render` groups) |
 | NVIDIA GPU (*Nvidia Driver* plugin) | Extra parameters `--runtime=nvidia`; variables `NVIDIA_VISIBLE_DEVICES=all` (or the GPU UUID shown by the plugin) and `NVIDIA_DRIVER_CAPABILITIES=all` |
 
@@ -94,7 +93,6 @@ or the equivalent command below). Settings that must be present:
 docker run -d --name aesthete --restart unless-stopped \
   -p 8080:8080 \
   -v /mnt/user/media:/media:ro \
-  --tmpfs /tmp/hls:mode=1777,size=64m \
   --device=/dev/dri \
   ghcr.io/rgathub/aesthete:latest
 
@@ -102,7 +100,6 @@ docker run -d --name aesthete --restart unless-stopped \
 docker run -d --name aesthete --restart unless-stopped \
   -p 8080:8080 \
   -v /mnt/user/media:/media:ro \
-  --tmpfs /tmp/hls:mode=1777,size=64m \
   --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all \
   ghcr.io/rgathub/aesthete:latest
@@ -132,6 +129,7 @@ Every setting is an environment variable with a matching command-line option
 | `FPS`        | `--fps`        | `30`        | Output frame rate. |
 | `CAPTION`    | `--caption`    | unset       | Caption line burned into the picture (see below). |
 | `PORT`       | `--port`       | `8080`      | HTTP port inside the container. |
+| `HLS_DIR`    | `--hls-dir`    | `/dev/shm/hls` | Folder for the live segments. The default is RAM (Docker's `/dev/shm`, no setup needed, uses about 10 MB); `/tmp/hls` writes them to disk instead. The log shows which, and how much room is left. |
 
 `RUST_LOG` (default `info`) sets the log level. `aesthete --help` lists the options.
 
@@ -196,8 +194,9 @@ An empty or unreadable folder shows a "No media found" slide and is rescanned ev
 - **Software encoding although a GPU is present:** the log says why the device failed its
   test encode. Usual causes: `/dev/dri` not passed in, the render node's group not added
   (`group_add`), or, for NVIDIA, the container toolkit missing.
-- **`Permission denied` creating `/tmp/hls/live.m3u8`:** the tmpfs must be writable by the
-  non-root user; keep `mode=1777` on the `tmpfs:` line.
+- **`too little room` warning for the segments:** they live in Docker's RAM area `/dev/shm`
+  (64 MB by default). Add `--shm-size=128m` to the container, or set `HLS_DIR=/tmp/hls` to
+  write them to disk instead.
 - **Container keeps restarting:** the watchdog exits (code 1) when no new segment is written
   for 30 s, and `restart: unless-stopped` brings it back. Repeated restarts mean the encoder
   stalls; try `ENCODER=software` to confirm, and report the log.

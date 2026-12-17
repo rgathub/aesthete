@@ -104,11 +104,9 @@ RUN --mount=type=bind,from=ffmpeg,source=/opt/ffmpeg/bin/ffmpeg,target=/tmp/ffmp
 # host's render GID with group_add when it differs).
 RUN groupadd -f render \
     && useradd --system --uid 1000 --no-create-home --shell /usr/sbin/nologin \
-        --groups video,render aesthete \
-    && mkdir -p /tmp/hls && chown aesthete:aesthete /tmp/hls
+        --groups video,render aesthete
 USER aesthete
-# /tmp/hls holds only a few seconds of segments; mount it as tmpfs
-# (compose: `tmpfs: [/tmp/hls]`) so they never touch disk.
+# Live segments go to /dev/shm/hls (RAM, in every container); HLS_DIR moves them.
 VOLUME /media
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \

@@ -1,6 +1,12 @@
 # Changelog
 
-## [0.1.0] - Unreleased
+## [Unreleased]
+
+- Live segments are kept in RAM by default (`/dev/shm/hls`), so the `--tmpfs` extra parameter
+  is no longer needed. `HLS_DIR` moves them, for example `HLS_DIR=/tmp/hls` to use disk. The
+  log says where they are and warns when there is too little room.
+
+## [0.1.0] - 2026-12-17
 
 First release.
 
