@@ -34,6 +34,20 @@ pub struct Config {
     pub fps: u32,
     pub caption: Option<String>,
     pub port: u16,
+    pub hls_dir: PathBuf,
+}
+
+/// Where live segments go unless `HLS_DIR` says otherwise: Docker's
+/// RAM-backed `/dev/shm`, present in every container.
+pub const DEFAULT_HLS_DIR: &str = "/dev/shm/hls";
+
+/// The segment folder as the `--healthcheck` probe sees it: it runs without
+/// the server's arguments, so only `HLS_DIR` can move it.
+pub fn hls_dir_from_env() -> PathBuf {
+    std::env::var_os("HLS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_HLS_DIR))
 }
 
 /// Raw command-line / environment form; validated into [`Config`].
@@ -73,6 +87,9 @@ struct Args {
     /// HTTP port
     #[arg(long, env = "PORT", default_value_t = 8080, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
+    /// Folder for the live segments (default: RAM, /dev/shm/hls)
+    #[arg(long, env = "HLS_DIR", default_value = DEFAULT_HLS_DIR)]
+    hls_dir: PathBuf,
 }
 
 fn parse_bool(s: &str) -> Result<bool, String> {
@@ -125,6 +142,7 @@ impl Config {
             fps: a.fps,
             caption: a.caption.filter(|c| !c.is_empty()),
             port: a.port,
+            hls_dir: a.hls_dir,
         })
     }
 }
@@ -136,7 +154,7 @@ pub(crate) mod test_support {
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
-    const VARS: [&str; 11] = [
+    const VARS: [&str; 12] = [
         "MEDIA",
         "DELAY",
         "SHUFFLE",
@@ -148,6 +166,7 @@ pub(crate) mod test_support {
         "FPS",
         "CAPTION",
         "PORT",
+        "HLS_DIR",
     ];
 
     /// Holds the global env lock and clears all aesthete variables on entry
@@ -213,6 +232,7 @@ mod tests {
         assert_eq!(c.encoder, EncoderChoice::Auto);
         assert_eq!(c.gpu, None);
         assert_eq!((c.width, c.height), (1920, 1080));
+        assert_eq!(c.hls_dir, PathBuf::from("/dev/shm/hls"));
         assert_eq!(c.fps, 30);
         assert_eq!(c.caption, None);
         assert_eq!(c.port, 8080);
@@ -292,5 +312,26 @@ mod tests {
         assert!(with_env(&[], || parse(&["--sort", "random"])).is_err());
         assert!(with_env(&[], || parse(&["--encoder", "x264"])).is_err());
         assert!(with_env(&[], || parse(&["--fps", "0"])).is_err());
+    }
+
+    #[test]
+    fn hls_dir_from_env_or_flag() {
+        let c = with_env(&[("HLS_DIR", "/tmp/hls")], || parse(&[]).unwrap());
+        assert_eq!(c.hls_dir, PathBuf::from("/tmp/hls"));
+        let c = with_env(&[], || parse(&["--hls-dir", "/data/hls"]).unwrap());
+        assert_eq!(c.hls_dir, PathBuf::from("/data/hls"));
+    }
+
+    #[test]
+    fn healthcheck_dir_follows_env() {
+        with_env(&[], || {
+            assert_eq!(hls_dir_from_env(), PathBuf::from("/dev/shm/hls"))
+        });
+        with_env(&[("HLS_DIR", "")], || {
+            assert_eq!(hls_dir_from_env(), PathBuf::from("/dev/shm/hls"))
+        });
+        with_env(&[("HLS_DIR", "/tmp/hls")], || {
+            assert_eq!(hls_dir_from_env(), PathBuf::from("/tmp/hls"))
+        });
     }
 }

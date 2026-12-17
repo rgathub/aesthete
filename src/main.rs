@@ -6,10 +6,11 @@ mod server;
 mod show;
 mod sink;
 mod source;
+mod storage;
 mod watchdog;
 
 use std::ffi::CStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use config::Config;
@@ -20,7 +21,7 @@ fn main() -> anyhow::Result<()> {
         .nth(1)
         .is_some_and(|a| a == "--healthcheck")
     {
-        let fresh = watchdog::is_fresh(&PathBuf::from(HLS_DIR).join("live.m3u8"), STALE_AFTER);
+        let fresh = watchdog::is_fresh(&config::hls_dir_from_env().join("live.m3u8"), STALE_AFTER);
         std::process::exit(if fresh { 0 } else { 1 });
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -34,21 +35,29 @@ fn main() -> anyhow::Result<()> {
     log::info!("FFmpeg {}", version.trim_start_matches('n'));
 
     let enc = encoder::choose(&config)?;
-    let dir = hls_dir()?;
+    let dir = hls_dir(&config.hls_dir)?;
     let sink = sink::Sink::open(&dir, &config, &enc)?;
     server::serve(dir.clone(), config.port)?;
     watchdog::spawn(dir, STALE_AFTER);
     show::run(config, sink, show::RealClock)
 }
 
-/// Create the HLS output directory and return its path.
-fn hls_dir() -> anyhow::Result<PathBuf> {
-    let dir = PathBuf::from(HLS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+/// Create the HLS output directory, log where it lives, and return its path.
+fn hls_dir(dir: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow::anyhow!("creating segment folder {}: {e}", dir.display()))?;
+    match storage::probe(dir) {
+        Ok(space) => match storage::describe(dir, space) {
+            (true, msg) => log::warn!("{msg}"),
+            (false, msg) => log::info!("{msg}"),
+        },
+        Err(e) => log::warn!(
+            "segments: {} (could not check free space: {e})",
+            dir.display()
+        ),
+    }
+    Ok(dir.to_path_buf())
 }
-
-const HLS_DIR: &str = "/tmp/hls";
 
 /// No new segment (watchdog) or playlist update (healthcheck) for this long
 /// means the stream is stuck.

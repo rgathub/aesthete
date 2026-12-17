@@ -338,6 +338,7 @@ mod tests {
             fps: FPS,
             caption: Some("%n %u/%l".into()),
             port: 8080,
+            hls_dir: PathBuf::from("/dev/shm/hls"),
         }
     }
 

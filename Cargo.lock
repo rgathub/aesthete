@@ -10,6 +10,7 @@ dependencies = [
  "clap",
  "env_logger",
  "ffmpeg-next",
+ "libc",
  "log",
  "rand",
  "tempfile",

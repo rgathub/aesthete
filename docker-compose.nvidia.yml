@@ -20,8 +20,6 @@ services:
     volumes:
       # PLACEHOLDER: replace /path/to/your/media with your folder's absolute path
       - /path/to/your/media:/media:ro
-    tmpfs:
-      - /tmp/hls:mode=1777,size=64m
     environment:
       ENCODER: auto                  # or nvenc to require the GPU
       # GPU: "0"                     # NVIDIA device index
