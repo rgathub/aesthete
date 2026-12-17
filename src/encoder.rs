@@ -24,6 +24,9 @@ pub struct Chosen {
     /// VA-API render node path or NVENC GPU index; `None` for software (and
     /// for NVENC with no `GPU` set, meaning "any").
     pub device: Option<String>,
+    /// VA-API only: open with `low_power=1` (VAEntrypointEncSliceLP). Many
+    /// Intel drivers expose only the low-power H.264 entrypoint.
+    pub low_power: bool,
 }
 
 /// Pick an encoder per Global Constraints: NVENC, then VA-API render nodes in
@@ -71,21 +74,47 @@ fn software() -> Chosen {
     Chosen {
         name: SOFTWARE,
         device: None,
+        low_power: false,
     }
 }
 
 fn describe(c: &Chosen) -> String {
+    let lp = if c.low_power { " (low_power)" } else { "" };
     match &c.device {
-        Some(d) => format!("{} on {d}", c.name),
-        None => c.name.to_string(),
+        Some(d) => format!("{} on {d}{lp}", c.name),
+        None => format!("{}{lp}", c.name),
     }
 }
 
 fn try_candidate(c: Chosen, cfg: &Config) -> anyhow::Result<Chosen> {
-    log::info!("encoder: found {}, test encoding", describe(&c));
-    test_encode(&c, cfg).with_context(|| format!("{} failed its test encode", describe(&c)))?;
-    log::info!("encoder: using {}", describe(&c));
-    Ok(c)
+    with_low_power_retry(c, |c| {
+        log::info!("encoder: found {}, test encoding", describe(c));
+        test_encode(c, cfg).with_context(|| format!("{} failed its test encode", describe(c)))
+    })
+    .inspect(|c| log::info!("encoder: using {}", describe(c)))
+}
+
+/// Run `test` on `c`; for VA-API, if that fails, retry the same device with
+/// `low_power` set. The returned `Chosen` records the mode that worked, so
+/// the sink opens the encoder exactly as the test encode did.
+fn with_low_power_retry(
+    c: Chosen,
+    mut test: impl FnMut(&Chosen) -> anyhow::Result<()>,
+) -> anyhow::Result<Chosen> {
+    match test(&c) {
+        Ok(()) => Ok(c),
+        Err(e) if c.name == VAAPI && !c.low_power => {
+            log::info!("encoder: {e:#}; retrying with low_power=1");
+            let lp = Chosen {
+                low_power: true,
+                ..c
+            };
+            test(&lp)
+                .map(|()| lp)
+                .map_err(|e2| e2.context(format!("{e:#}")))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn nvenc_candidate(cfg: &Config) -> anyhow::Result<Chosen> {
@@ -103,6 +132,7 @@ fn nvenc_candidate(cfg: &Config) -> anyhow::Result<Chosen> {
     Ok(Chosen {
         name: NVENC,
         device,
+        low_power: false,
     })
 }
 
@@ -146,6 +176,7 @@ fn vaapi_candidates(cfg: &Config) -> anyhow::Result<Vec<Chosen>> {
         .map(|p| Chosen {
             name: VAAPI,
             device: Some(p),
+            low_power: false,
         })
         .collect())
 }
@@ -221,7 +252,7 @@ impl VideoEncoder {
         // SAFETY: ctx is a valid, not yet opened codec context.
         unsafe {
             let p = ctx.as_mut_ptr();
-            (*p).profile = ffi::AV_PROFILE_H264_HIGH as i32;
+            (*p).profile = ffi::AV_PROFILE_H264_HIGH;
             (*p).level = 41;
         }
         let mut opts = Dictionary::new();
@@ -241,6 +272,9 @@ impl VideoEncoder {
                 }
                 opts.set("profile", "high");
                 opts.set("level", "4.1");
+                if c.low_power {
+                    opts.set("low_power", "1");
+                }
                 hw = Some(hwdev);
                 upload = Some(graph);
             }
@@ -491,4 +525,75 @@ fn build_upload(
         bail!("hwupload produced no hardware frames context");
     }
     Ok((g, frames))
+}
+
+#[cfg(test)]
+mod low_power_tests {
+    use super::*;
+
+    fn vaapi() -> Chosen {
+        Chosen {
+            name: VAAPI,
+            device: Some("/dev/dri/renderD128".into()),
+            low_power: false,
+        }
+    }
+
+    #[test]
+    fn vaapi_retries_with_low_power() {
+        let mut tried = Vec::new();
+        let c = with_low_power_retry(vaapi(), |c| {
+            tried.push(c.low_power);
+            if c.low_power {
+                Ok(())
+            } else {
+                bail!("no usable encoding entrypoint")
+            }
+        })
+        .unwrap();
+        assert_eq!(tried, [false, true]);
+        assert!(c.low_power);
+        assert_eq!(c.device.as_deref(), Some("/dev/dri/renderD128"));
+        assert!(describe(&c).contains("low_power"));
+    }
+
+    #[test]
+    fn vaapi_normal_mode_wins_first() {
+        let mut calls = 0;
+        let c = with_low_power_retry(vaapi(), |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(!c.low_power);
+    }
+
+    #[test]
+    fn vaapi_both_modes_fail_reports_both() {
+        let err = with_low_power_retry(vaapi(), |c| {
+            if c.low_power {
+                bail!("lp failed")
+            } else {
+                bail!("normal failed")
+            }
+        })
+        .unwrap_err();
+        let s = format!("{err:#}");
+        assert!(
+            s.contains("lp failed") && s.contains("normal failed"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn non_vaapi_is_not_retried() {
+        let mut calls = 0;
+        let r = with_low_power_retry(software(), |_| {
+            calls += 1;
+            bail!("nope")
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
+    }
 }

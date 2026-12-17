@@ -91,7 +91,7 @@ fn parse_resolution(s: &str) -> Result<(u32, u32), String> {
     if w == 0 || h == 0 {
         return Err(bad());
     }
-    if w % 2 != 0 || h % 2 != 0 {
+    if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
         return Err(format!(
             "width and height must be even for yuv420p, got {w}x{h}"
         ));

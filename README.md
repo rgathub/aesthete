@@ -17,14 +17,20 @@ Raspberry Pi.
 
 ```sh
 git clone <this repository> aesthete && cd aesthete
-mkdir media                      # or point the volume at your own folder
+# Edit docker-compose.yml: replace the placeholder /path/to/your/media
+# with the absolute path of your pictures/videos folder, then:
 docker compose up -d --build     # Intel/AMD or CPU only
 ```
+
+No image is published yet, so the first `--build` compiles FFmpeg and OpenH264 from source.
+Expect roughly 10–30 minutes and a few GB of build space, depending on the machine.
 
 Open `http://<server>:8080/` in a browser, or play `http://<server>:8080/live.m3u8` in VLC.
 The first picture appears a few seconds after start-up.
 
-Edit the `volumes:` line in `docker-compose.yml` to mount your media folder. It is mounted
+The `volumes:` line in `docker-compose.yml` reads `/path/to/your/media:/media:ro`; the left
+part is a placeholder for your media folder (for example `/srv/photos` or, on Unraid,
+`/mnt/user/media`). It is mounted
 read-only; aesthete never writes to it.
 
 ### Intel or AMD GPU (VA-API)
@@ -58,7 +64,59 @@ NVIDIA container runtime, which the compose file requests with the `video` and `
 capabilities (plus the generic `gpu`). Without that runtime NVENC fails its test encode and aesthete falls back to the
 next encoder (see the start-up log).
 
-Both compose files cap Docker's logs at 3 � 10 MB (`logging:`).
+Both compose files cap Docker's logs at 3 × 10 MB (`logging:`).
+
+## Unraid
+
+Stock Unraid has no `docker compose`, and no aesthete image is published yet, so the image is
+built locally on the server first. Open a terminal on the Unraid host:
+
+```sh
+cd /mnt/user/appdata                   # any share with a few GB free
+git clone <this repository> aesthete && cd aesthete
+docker build --target runtime -t aesthete:latest -f docker/Dockerfile .   # 10–30 min
+```
+
+Then run it in one of two ways.
+
+**Compose Manager plugin** (Community Applications → *Docker Compose Manager*): add a stack,
+paste `docker-compose.yml` (Intel/AMD/CPU) or `docker-compose.nvidia.yml`, and replace the
+placeholder `/path/to/your/media` with an absolute share path such as `/mnt/user/media`.
+Relative paths like `./media` resolve inside the plugin's project folder, not your share.
+
+**Docker template / `docker run`** (*Docker → Add Container*, repository `aesthete:latest`,
+or the equivalent command below). Settings that must be present:
+
+| Setting | Value |
+|---------|-------|
+| Port | `8080` → container `8080` |
+| Path | host `/mnt/user/media` (your share, absolute) → container `/media`, read-only |
+| Extra parameters | `--tmpfs /tmp/hls:mode=1777,size=64m` (the live segments; `mode=1777` is required, the container runs as non-root) |
+| Intel/AMD GPU | Extra parameters `--device=/dev/dri` (add `--group-add <gid>` if `stat -c %g /dev/dri/renderD128` is not in the image's `video`/`render` groups) |
+| NVIDIA GPU (*Nvidia Driver* plugin) | Extra parameters `--runtime=nvidia`; variables `NVIDIA_VISIBLE_DEVICES=all` (or the GPU UUID shown by the plugin) and `NVIDIA_DRIVER_CAPABILITIES=all` |
+
+```sh
+# Intel/AMD (drop --device for CPU only)
+docker run -d --name aesthete --restart unless-stopped \
+  -p 8080:8080 \
+  -v /mnt/user/media:/media:ro \
+  --tmpfs /tmp/hls:mode=1777,size=64m \
+  --device=/dev/dri \
+  aesthete:latest
+
+# NVIDIA (Unraid Nvidia Driver plugin)
+docker run -d --name aesthete --restart unless-stopped \
+  -p 8080:8080 \
+  -v /mnt/user/media:/media:ro \
+  --tmpfs /tmp/hls:mode=1777,size=64m \
+  --runtime=nvidia \
+  -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all \
+  aesthete:latest
+```
+
+Replace `/mnt/user/media` with your own share. Check `docker logs aesthete | grep encoder`
+to see which encoder was chosen. After `git pull`, rebuild the image and recreate the
+container to update.
 
 ## Settings
 
