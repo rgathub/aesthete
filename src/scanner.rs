@@ -160,6 +160,7 @@ mod tests {
             caption: None,
             port: 8080,
             hls_dir: PathBuf::from("/dev/shm/hls"),
+            mute: false,
         };
         for pair in extra.chunks(2) {
             match (pair[0], pair[1]) {

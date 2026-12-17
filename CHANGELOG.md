@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `MUTE=1` replaces all sound with silence; the stream keeps a silent audio track.
+
 ## [0.2.0] - 2026-12-17
 
 - GPU order: integrated graphics are tried first, then dedicated cards (NVIDIA, then other
