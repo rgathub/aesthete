@@ -7,7 +7,8 @@ services:
       context: .
       dockerfile: docker/Dockerfile
       target: runtime
-    image: aesthete:latest
+    # Published image; `docker compose up -d --build` builds it locally instead.
+    image: ghcr.io/rgathub/aesthete:latest
     restart: unless-stopped
     logging:                         # bounded logs for unattended use
       driver: json-file
