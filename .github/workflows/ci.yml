@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Format, Clippy & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The dev image holds the LGPL FFmpeg build and the Rust toolchain. The
+      # FFmpeg stage is slow to build, so every layer is cached in GitHub's
+      # cache and only rebuilt when the Dockerfile changes.
+      - name: Build dev image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: dev
+          tags: aesthete-dev
+          load: true
+          cache-from: type=gha,scope=dev
+          cache-to: type=gha,scope=dev,mode=max
+
+      - name: Format
+        run: docker run --rm -v "$PWD:/src" aesthete-dev cargo fmt --check
+
+      - name: Clippy
+        run: docker run --rm -v "$PWD:/src" aesthete-dev cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: docker run --rm -v "$PWD:/src" aesthete-dev cargo test --locked
+
+  image:
+    name: Build & Smoke-test Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build dev image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: dev
+          tags: aesthete-dev
+          load: true
+          cache-from: type=gha,scope=dev
+
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: runtime
+          tags: aesthete:ci
+          load: true
+          cache-from: |
+            type=gha,scope=dev
+            type=gha,scope=runtime
+          cache-to: type=gha,scope=runtime,mode=max
+
+      - name: Smoke test
+        run: scripts/smoke-test.sh aesthete:ci aesthete-dev

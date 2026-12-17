@@ -19,11 +19,13 @@ Raspberry Pi.
 git clone <this repository> aesthete && cd aesthete
 # Edit docker-compose.yml: replace the placeholder /path/to/your/media
 # with the absolute path of your pictures/videos folder, then:
-docker compose up -d --build     # Intel/AMD or CPU only
+docker compose pull && docker compose up -d     # Intel/AMD or CPU only
 ```
 
-No image is published yet, so the first `--build` compiles FFmpeg and OpenH264 from source.
-Expect roughly 10–30 minutes and a few GB of build space, depending on the machine.
+`docker compose pull` fetches the released image `ghcr.io/rgathub/aesthete` (see
+[Releases](#releases)). To build it yourself instead, run `docker compose up -d --build`;
+that compiles FFmpeg and OpenH264 from source and takes roughly 10–30 minutes and a few GB
+of build space.
 
 Open `http://<server>:8080/` in a browser, or play `http://<server>:8080/live.m3u8` in VLC.
 The first picture appears a few seconds after start-up.
@@ -68,13 +70,14 @@ Both compose files cap Docker's logs at 3 × 10 MB (`logging:`).
 
 ## Unraid
 
-Stock Unraid has no `docker compose`, and no aesthete image is published yet, so the image is
-built locally on the server first. Open a terminal on the Unraid host:
+Stock Unraid has no `docker compose`. Use the released image `ghcr.io/rgathub/aesthete:latest`
+(see [Releases](#releases) for signing in while the repository is private), or build it on
+the server from a terminal on the Unraid host:
 
 ```sh
 cd /mnt/user/appdata                   # any share with a few GB free
 git clone <this repository> aesthete && cd aesthete
-docker build --target runtime -t aesthete:latest -f docker/Dockerfile .   # 10–30 min
+docker build --target runtime -t ghcr.io/rgathub/aesthete:latest -f docker/Dockerfile .   # 10–30 min
 ```
 
 Then run it in one of two ways.
@@ -84,7 +87,7 @@ paste `docker-compose.yml` (Intel/AMD/CPU) or `docker-compose.nvidia.yml`, and r
 placeholder `/path/to/your/media` with an absolute share path such as `/mnt/user/media`.
 Relative paths like `./media` resolve inside the plugin's project folder, not your share.
 
-**Docker template / `docker run`** (*Docker → Add Container*, repository `aesthete:latest`,
+**Docker template / `docker run`** (*Docker → Add Container*, repository `ghcr.io/rgathub/aesthete:latest`,
 or the equivalent command below). Settings that must be present:
 
 | Setting | Value |
@@ -102,7 +105,7 @@ docker run -d --name aesthete --restart unless-stopped \
   -v /mnt/user/media:/media:ro \
   --tmpfs /tmp/hls:mode=1777,size=64m \
   --device=/dev/dri \
-  aesthete:latest
+  ghcr.io/rgathub/aesthete:latest
 
 # NVIDIA (Unraid Nvidia Driver plugin)
 docker run -d --name aesthete --restart unless-stopped \
@@ -111,7 +114,7 @@ docker run -d --name aesthete --restart unless-stopped \
   --tmpfs /tmp/hls:mode=1777,size=64m \
   --runtime=nvidia \
   -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all \
-  aesthete:latest
+  ghcr.io/rgathub/aesthete:latest
 ```
 
 Replace `/mnt/user/media` with your own share. Check `docker logs aesthete | grep encoder`
@@ -223,6 +226,20 @@ docker compose -f docker-compose.dev.yml run --rm dev cargo test      # tests
 The Dockerfile builds FFmpeg 7.1.1 and OpenH264 2.4.1 from source (pinned tags at the top
 of `docker/Dockerfile`) and fails the build if FFmpeg was configured with `--enable-gpl` or
 `--enable-nonfree`.
+
+## Releases
+
+Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` runs the release workflow: it
+builds and tests everything, smoke-tests the image, publishes it to the GitHub Container
+Registry as `ghcr.io/rgathub/aesthete:X.Y.Z`, `:X.Y` and `:latest`, and creates a GitHub
+release. Only `linux/amd64` is built.
+
+While the repository is private, so is the image. Sign in once on each machine that pulls it,
+with a personal access token that has the `read:packages` scope:
+
+```sh
+echo <token> | docker login ghcr.io -u <github-user> --password-stdin
+```
 
 ## Licence
 

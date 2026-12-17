@@ -13,5 +13,7 @@ First release.
 - Captions with `%f %n %u %l %w %h %%`; EXIF orientation; animated GIFs.
 - Skips undecodable files, picks up new files on the next pass, "No media found" slide.
 - Watchdog (exit after 30 s without a segment), Docker `HEALTHCHECK` (`--healthcheck`).
+- CI (format, clippy, tests, image smoke test) and a tag-driven release that publishes
+  `ghcr.io/rgathub/aesthete`.
 - Docker image (Debian bookworm-slim, non-root, LGPL FFmpeg 7.1.1), compose files for
   Intel/AMD and NVIDIA.
