@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
 - `MUTE=1` replaces all sound with silence; the stream keeps a silent audio track.
 - The media folder is scanned in the background while the show plays, so a
   slow scan of a big or network library no longer freezes the stream or
