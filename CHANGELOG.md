@@ -3,6 +3,21 @@
 ## [Unreleased]
 
 - `MUTE=1` replaces all sound with silence; the stream keeps a silent audio track.
+- The media folder is scanned in the background while the show plays, so a
+  slow scan of a big or network library no longer freezes the stream or
+  restarts the container; a "Scanning media" slide shows if a scan is still
+  running when it is needed.
+- Stalled clients time out instead of holding a connection forever, and the
+  stream can be loaded from other origins (CORS).
+- Players are told when a restarted container starts its timestamps again.
+- Releases publish the exact image that passed the smoke test.
+- Widescreen video with non-square pixels (DVD, DV, HDV) shows at its real
+  shape.
+- A sound format change partway through a video no longer stops it, and
+  audio far ahead of its video no longer grows memory without limit.
+- iPhone HEIC photos are shown whole (their tile grid is assembled).
+- Rotation is read from TIFF/DNG, PNG and WebP metadata, not only JPEG.
+- With shuffle on, an item no longer plays twice in a row across passes.
 
 ## [0.2.0] - 2026-12-17
 
