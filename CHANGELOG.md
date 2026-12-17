@@ -18,6 +18,10 @@
 - iPhone HEIC photos are shown whole (their tile grid is assembled).
 - Rotation is read from TIFF/DNG, PNG and WebP metadata, not only JPEG.
 - With shuffle on, an item no longer plays twice in a row across passes.
+- The healthcheck watches the folder the server really uses, also when it
+  was set with `--hls-dir`.
+- Pictures over 100 megapixels are skipped instead of being decoded.
+- GitHub Actions are pinned to commits and kept current by Dependabot.
 
 ## [0.2.0] - 2026-12-17
 

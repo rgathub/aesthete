@@ -44,6 +44,22 @@ pub const DEFAULT_HLS_DIR: &str = "/dev/shm/hls";
 
 /// The segment folder as the `--healthcheck` probe sees it: it runs without
 /// the server's arguments, so only `HLS_DIR` can move it.
+/// Where the running server notes its real segment folder, so the
+/// `--healthcheck` probe (started by Docker without the server's flags)
+/// checks the right place even when `--hls-dir` was used.
+pub const HLS_DIR_NOTE: &str = "/tmp/aesthete-hls-dir";
+
+/// The folder the healthcheck should watch: the running server's note if
+/// there is one, else `HLS_DIR`, else the default.
+pub fn healthcheck_dir(note: &std::path::Path) -> PathBuf {
+    std::fs::read_to_string(note)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(hls_dir_from_env)
+}
+
 pub fn hls_dir_from_env() -> PathBuf {
     std::env::var_os("HLS_DIR")
         .filter(|v| !v.is_empty())
@@ -334,6 +350,25 @@ mod tests {
         assert_eq!(c.hls_dir, PathBuf::from("/tmp/hls"));
         let c = with_env(&[], || parse(&["--hls-dir", "/data/hls"]).unwrap());
         assert_eq!(c.hls_dir, PathBuf::from("/data/hls"));
+    }
+
+    #[test]
+    fn healthcheck_prefers_the_servers_note() {
+        let d = tempfile::tempdir().unwrap();
+        let note = d.path().join("note");
+        with_env(&[("HLS_DIR", "/tmp/hls")], || {
+            assert_eq!(
+                healthcheck_dir(&note),
+                PathBuf::from("/tmp/hls"),
+                "no note: env"
+            );
+            std::fs::write(&note, "/data/hls\n").unwrap();
+            assert_eq!(
+                healthcheck_dir(&note),
+                PathBuf::from("/data/hls"),
+                "note wins"
+            );
+        });
     }
 
     #[test]

@@ -20,6 +20,9 @@ const RATE: usize = 48_000;
 const CHUNK: usize = 1024;
 /// Upper bound on the output-size frames kept for an animated picture.
 const MAX_PICTURE_BYTES: usize = 256 << 20;
+/// Largest picture decoded, in pixels: 100 MP covers 48 MP phone photos and
+/// big panoramas; larger files are skipped instead of exhausting memory.
+const MAX_PICTURE_PIXELS: i64 = 100_000_000;
 
 pub enum Chunk {
     Video(frame::Video),
@@ -629,9 +632,17 @@ impl PictureSource {
         let idx = st.index();
         let tb = st.time_base();
         let st_matrix = stream_matrix(&st);
-        let mut dec = codec::context::Context::from_parameters(st.parameters())?
-            .decoder()
-            .video()?;
+        let mut ctx = codec::context::Context::from_parameters(st.parameters())?;
+        // Refuse pictures too big to decode safely (a 20000x20000 PNG needs
+        // over 1.5 GB): first from the header, and FFmpeg checks again
+        // before allocating in case the header had no size.
+        // SAFETY: plain field reads/writes on a context not yet opened.
+        let (w, h) = unsafe { ((*ctx.as_ptr()).width as i64, (*ctx.as_ptr()).height as i64) };
+        if w * h > MAX_PICTURE_PIXELS {
+            bail!("picture of {w}x{h} is too large (limit {MAX_PICTURE_PIXELS} pixels)");
+        }
+        unsafe { (*ctx.as_mut_ptr()).max_pixels = MAX_PICTURE_PIXELS };
+        let mut dec = ctx.decoder().video()?;
         let secs = |ts: i64| ts as f64 * tb.numerator() as f64 / tb.denominator().max(1) as f64;
         let delay = cfg.delay.as_secs_f64();
         let frame_bytes = (cfg.width as usize * cfg.height as usize * 3)
@@ -793,10 +804,6 @@ impl PictureSource {
 
 // ---------------------------------------------------------------- HEIF grids
 
-/// Largest assembled grid accepted, in pixels (a 48 MP iPhone photo is
-/// about 48 M); bigger is refused instead of exhausting memory.
-const MAX_GRID_PIXELS: i64 = 100_000_000;
-
 /// HEIF/HEIC photos (every iPhone photo) store the picture as a grid of
 /// separately coded tiles, which FFmpeg exposes as a tile-grid stream
 /// group. Decode every tile and assemble the cropped picture as yuv420p,
@@ -848,7 +855,7 @@ fn tile_grid_picture(
     if cw <= 0 || ch <= 0 || grid.tiles.is_empty() {
         bail!("empty HEIF tile grid");
     }
-    if cw as i64 * ch as i64 > MAX_GRID_PIXELS {
+    if cw as i64 * ch as i64 > MAX_PICTURE_PIXELS {
         bail!("HEIF grid of {cw}x{ch} is too large");
     }
     let matrix = ictx
@@ -1369,6 +1376,27 @@ mod tests {
 
     fn luma(f: &frame::Video, x: usize, y: usize) -> u8 {
         f.data(0)[y * f.stride(0) + x]
+    }
+
+    #[test]
+    fn huge_picture_is_skipped_not_decoded() {
+        // A 12000x9000 PNG (108 MP) is over the limit; it is refused from its
+        // header, before 160+ MB of pixels are decoded.
+        let dir = tempfile::tempdir().unwrap();
+        let path = p(dir.path(), "huge.png");
+        ff(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=12000x9000",
+            "-frames:v",
+            "1",
+            &path,
+        ]);
+        let e = open(&item(&path, Kind::Picture), &cfg(1), &|_| None)
+            .err()
+            .expect("huge picture refused");
+        assert!(format!("{e:#}").contains("too large"), "{e:#}");
     }
 
     #[test]
