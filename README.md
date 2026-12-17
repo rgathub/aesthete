@@ -71,7 +71,7 @@ Both compose files cap Docker's logs at 3 × 10 MB (`logging:`).
 ## Unraid
 
 Stock Unraid has no `docker compose`. Use the released image `ghcr.io/rgathub/aesthete:latest`
-(see [Releases](#releases) for signing in while the repository is private), or build it on
+(public, no sign-in needed), or build it on
 the server from a terminal on the Unraid host:
 
 ```sh
@@ -234,12 +234,7 @@ builds and tests everything, smoke-tests the image, publishes it to the GitHub C
 Registry as `ghcr.io/rgathub/aesthete:X.Y.Z`, `:X.Y` and `:latest`, and creates a GitHub
 release. Only `linux/amd64` is built.
 
-While the repository is private, so is the image. Sign in once on each machine that pulls it,
-with a personal access token that has the `read:packages` scope:
-
-```sh
-echo <token> | docker login ghcr.io -u <github-user> --password-stdin
-```
+The image is public: `docker pull ghcr.io/rgathub/aesthete:latest` works without signing in.
 
 ## Licence
 
