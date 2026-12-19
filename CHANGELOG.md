@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- The browser page has mute and full screen buttons at the bottom right. They
+  fade out after 3 seconds and come back on mouse, touch or key input. The mute
+  button replaces the "Click or tap to unmute" overlay.
+- On screens that are not widescreen, such as a phone held upright, the browser
+  page zooms past the stream's own black bars, so pictures show as large as fits.
+
 ## [0.4.0] - 2026-12-17
 
 - FFmpeg 9.1 (from 7.1.1) with ffmpeg-next 9, OpenH264 2.7.0 (from 2.4.1),

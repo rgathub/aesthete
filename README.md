@@ -172,7 +172,7 @@ Example: `CAPTION="%n  (%u/%l)"`.
 
 | Device | How |
 |--------|-----|
-| Any browser (PC, phone, smart-TV browser) | Open `http://<server>:8080/`. Safari and most TVs play HLS natively; other browsers use the bundled hls.js. Click or tap once if the browser blocks autoplay with sound. |
+| Any browser (PC, phone, smart-TV browser) | Open `http://<server>:8080/`. Safari and most TVs play HLS natively; other browsers use the bundled hls.js. Playback starts muted; move the mouse or tap to show the mute and full screen buttons. |
 | VLC (desktop) | *Media → Open Network Stream* → `http://<server>:8080/live.m3u8`. |
 | Fire TV | Install VLC from the Amazon Appstore → *Browsing → New stream* → `http://<server>:8080/live.m3u8`. |
 | Google TV / Android TV | Install VLC from Google Play → *Browsing → Stream* → `http://<server>:8080/live.m3u8`. |
