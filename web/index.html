@@ -109,10 +109,28 @@
   });
   wake();
 
+  // A tap that brings the buttons back must not also press the one under it:
+  // by the time its click arrives the button is live again. This runs in the
+  // capture phase, so it sees the buttons before wake() shows them.
+  var wakingTap = false;
+  document.addEventListener('touchstart', function () {
+    wakingTap = controls.className === 'idle';
+  }, true);
+  document.addEventListener('click', function (e) {
+    if (wakingTap && controls.contains(e.target)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    wakingTap = false;
+  }, true);
+
   // The stream is one fixed frame size with black bars around pictures of
   // another shape. On a screen of another shape (a phone held upright) the
   // player adds its own bars too, so zoom until the picture itself fits.
   var SAMPLE_W = 320, SAMPLE_H = 180, BLACK = 10, SAMPLE_MS = 100;
+  // Rows above the caption line, which is burned into the bottom 7% or so of
+  // the frame (drawtext_caption in source.rs) and is not part of the picture.
+  var SCAN_H = 165;
   var sampler = document.createElement('canvas');
   sampler.width = SAMPLE_W;
   sampler.height = SAMPLE_H;
@@ -120,13 +138,13 @@
   var zoom = 1, pendingZoom = 1;
 
   // The share of the frame's width and height the picture covers, or null if
-  // the whole frame is black. The bars are equal on both sides, so the
-  // narrower one counts; that also keeps a caption in a bar on screen.
+  // it is all black. The bars are equal on both sides, so the narrower one
+  // counts. A picture that reaches the caption rows has no bar below it.
   function pictureShare() {
     sampleCtx.drawImage(video, 0, 0, SAMPLE_W, SAMPLE_H);
-    var px = sampleCtx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data;
+    var px = sampleCtx.getImageData(0, 0, SAMPLE_W, SCAN_H).data;
     var left = SAMPLE_W, right = -1, top = SAMPLE_H, bottom = -1;
-    for (var y = 0, i = 0; y < SAMPLE_H; y++) {
+    for (var y = 0, i = 0; y < SCAN_H; y++) {
       for (var x = 0; x < SAMPLE_W; x++, i += 4) {
         if (px[i] > BLACK || px[i + 1] > BLACK || px[i + 2] > BLACK) {
           if (x < left) left = x;
@@ -137,6 +155,7 @@
       }
     }
     if (right < 0) return null;
+    if (bottom === SCAN_H - 1) bottom = SAMPLE_H - 1;
     return { w: 1 - 2 * Math.min(left, SAMPLE_W - 1 - right) / SAMPLE_W,
              h: 1 - 2 * Math.min(top, SAMPLE_H - 1 - bottom) / SAMPLE_H };
   }
@@ -155,18 +174,33 @@
     }
     var share = pictureShare();
     if (!share) return;
-    var z = Math.max(1, Math.min(sx / share.w, sy / share.h) / Math.min(sx, sy));
+    var z = 1;
+    // A picture always fills the frame one way. If neither way is full, this
+    // is a dark scene or a message, not bars.
+    if (share.w > 0.97 || share.h > 0.97) {
+      z = Math.max(1, Math.min(sx / share.w, sy / share.h) / Math.min(sx, sy));
+    }
     // Zoom out at once so nothing is cut off; zoom in once two samples agree.
-    if (z < zoom || Math.abs(z - pendingZoom) < 0.02) {
-      if (Math.abs(z - zoom) >= 0.02) setZoom(z);
+    if (z < zoom) {
+      setZoom(z);
+    } else if (Math.abs(z - pendingZoom) < 0.02) {
+      if (z - zoom >= 0.02) setZoom(z);
     } else {
       pendingZoom = z;
     }
   }
   if (sampleCtx) {
+    var failures = 0;
     var fitTimer = setInterval(function () {
-      // A browser that won't let the page read the video keeps the plain view.
-      try { fitPicture(); } catch (e) { clearInterval(fitTimer); setZoom(1); }
+      try {
+        fitPicture();
+        failures = 0;
+      } catch (e) {
+        // Keep the plain view, and give up if the browser never lets the page
+        // read the video.
+        setZoom(1);
+        if (++failures >= 50) clearInterval(fitTimer);
+      }
     }, SAMPLE_MS);
   }
 

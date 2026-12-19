@@ -168,6 +168,9 @@ Only one GPU encodes: the show is encoded once for all screens, so a second GPU 
 
 Example: `CAPTION="%n  (%u/%l)"`.
 
+On a phone held upright the browser page zooms in on the picture, which can cut off a caption
+that sits in the black bar beside it.
+
 ## Watching
 
 | Device | How |
