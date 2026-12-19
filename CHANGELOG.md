@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
 - The browser page has mute and full screen buttons at the bottom right. They
   fade out after 3 seconds and come back on mouse, touch or key input. The mute
   button replaces the "Click or tap to unmute" overlay.
