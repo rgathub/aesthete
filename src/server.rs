@@ -2,36 +2,58 @@
 //! Only exact routes are served; segment names must match `[A-Za-z0-9_-]+.ts`
 //! and are read from the HLS directory only.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const HLS_JS: &[u8] = include_bytes!("../web/hls.min.js");
 
-/// A client must send its request within this time...
+/// A client must send its whole request head within this time...
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// ...and keep reading the response: a stalled client (a TV that slept
 /// mid-download) gives up its slot after this long instead of holding it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// The whole response must be sent within this time, so a client that reads
+/// a few bytes now and then cannot hold a slot. A 10 MB segment at 2 Mbit/s
+/// takes 40 s.
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(90);
+
+/// Time limits of one connection; tests use shorter ones.
+#[derive(Clone, Copy)]
+struct Limits {
+    read: Duration,
+    write: Duration,
+    response: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    read: READ_TIMEOUT,
+    write: WRITE_TIMEOUT,
+    response: RESPONSE_DEADLINE,
+};
 /// Longest request head accepted.
 const MAX_HEAD: usize = 8 * 1024;
 
 /// Bind `0.0.0.0:port` and serve `dir` on a background thread.
 pub fn serve(dir: PathBuf, port: u16) -> anyhow::Result<JoinHandle<()>> {
+    serve_with(dir, port, LIMITS)
+}
+
+fn serve_with(dir: PathBuf, port: u16, limits: Limits) -> anyhow::Result<JoinHandle<()>> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| anyhow::anyhow!("cannot listen on port {port}: {e}"))?;
     log::info!("HTTP server listening on port {port}");
     Ok(std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
+            let Ok(stream) = stream else { continue };
             if INFLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
                 INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                let _ = write_response(&mut stream, false, 503, &[], &[]);
+                let mut d = Deadline::new(stream, Duration::from_secs(1), Duration::from_secs(1));
+                let _ = write_response(&mut d, false, 503, &[], &[]);
                 continue;
             }
             let dir = dir.clone();
@@ -39,9 +61,7 @@ pub fn serve(dir: PathBuf, port: u16) -> anyhow::Result<JoinHandle<()>> {
             // client can keep it.
             std::thread::spawn(move || {
                 let _slot = Slot; // released even if `handle` panics
-                let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-                if let Err(e) = handle(stream, &dir) {
+                if let Err(e) = handle(stream, &dir, limits) {
                     log::debug!("HTTP connection ended: {e}");
                 }
             });
@@ -76,22 +96,83 @@ impl Drop for Slot {
     }
 }
 
+/// A socket whose reads and writes all end by one absolute deadline. Each
+/// operation also keeps its own idle timeout; the deadline bounds the total,
+/// so a client cannot stretch a request or a response by trickling bytes.
+struct Deadline {
+    stream: TcpStream,
+    end: Instant,
+    idle: Duration,
+}
+
+impl Deadline {
+    fn new(stream: TcpStream, total: Duration, idle: Duration) -> Self {
+        Self {
+            stream,
+            end: Instant::now() + total,
+            idle,
+        }
+    }
+
+    /// Time left for the next operation, or a timeout error when none is.
+    fn budget(&self) -> std::io::Result<Duration> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection deadline passed",
+            ));
+        }
+        Ok(left.min(self.idle))
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let t = self.budget()?;
+        self.stream.set_read_timeout(Some(t))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadline {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let t = self.budget()?;
+        self.stream.set_write_timeout(Some(t))?;
+        // Small writes, so each one ends within the deadline.
+        let n = buf.len().min(64 * 1024);
+        self.stream.write(&buf[..n])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
 /// Serve one request, then close the connection.
-fn handle(stream: TcpStream, dir: &Path) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> {
+    // The whole head must arrive within `limits.read`, and at most MAX_HEAD
+    // bytes of it are ever buffered.
+    let head_in = Deadline::new(stream.try_clone()?, limits.read, limits.read);
+    let mut reader = BufReader::new(head_in).take(MAX_HEAD as u64);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    // Skip the headers; none change the response.
-    let mut seen = line.len();
+    if !line.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line too long or incomplete",
+        ));
+    }
+    // Skip the headers; none change the response. A head longer than
+    // MAX_HEAD ends at the cap, and the request is answered from its line.
     loop {
         let mut h = String::new();
         let n = reader.read_line(&mut h)?;
-        seen += n;
-        if n == 0 || h == "\r\n" || h == "\n" || seen > MAX_HEAD {
+        if n == 0 || h == "\r\n" || h == "\n" {
             break;
         }
     }
-    let mut stream = stream;
+    let mut stream = Deadline::new(stream, limits.response, limits.write);
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let head = method == "HEAD";
@@ -145,7 +226,7 @@ fn handle(stream: TcpStream, dir: &Path) -> std::io::Result<()> {
 }
 
 fn write_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     head_only: bool,
     status: u16,
     headers: &[(&str, &str)],
@@ -333,5 +414,107 @@ mod tests {
             let (st, _, _) = req(p, m, "/live.m3u8");
             assert!(st.contains("405"), "{m}: {st}");
         }
+    }
+
+    fn start_fast(limits: Limits) -> (tempfile::TempDir, u16) {
+        let dir = tempfile::tempdir().unwrap();
+        // Far larger than the socket buffers, so the client must read it.
+        std::fs::write(dir.path().join("big.ts"), vec![0x47u8; 32 * 1024 * 1024]).unwrap();
+        let port = free_port();
+        serve_with(dir.path().to_path_buf(), port, limits).unwrap();
+        (dir, port)
+    }
+
+    const FAST: Limits = Limits {
+        read: Duration::from_secs(2),
+        write: Duration::from_secs(2),
+        response: Duration::from_secs(3),
+    };
+
+    #[test]
+    fn endless_request_line_is_cut_at_max_head() {
+        // A line with no newline must not be buffered without limit.
+        let (_d, p) = start_fast(FAST);
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let chunk = vec![b'A'; 64 * 1024];
+        let mut sent = 0usize;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(5) {
+            match s.write(&chunk) {
+                Ok(n) => sent += n,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            sent < 64 * 1024 * 1024,
+            "server kept reading a {sent}-byte request line"
+        );
+    }
+
+    #[test]
+    fn trickled_request_head_hits_the_deadline() {
+        // One byte a second keeps each read alive; the total deadline still
+        // ends the connection.
+        let (_d, p) = start_fast(FAST);
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        let started = Instant::now();
+        let mut closed = false;
+        for b in b"GET /live.m3u8 HTTP/1.1\r\nHost: x\r\n"
+            .iter()
+            .cycle()
+            .take(30)
+        {
+            if s.write_all(&[*b]).is_err() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+            let mut buf = [0u8; 1];
+            if let Ok(0) = s.read(&mut buf) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(
+            closed,
+            "connection still open after {:?}",
+            started.elapsed()
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn slow_reader_loses_its_slot_at_the_response_deadline() {
+        // Read a little before each write timeout, past the response
+        // deadline; then drain. The server must have given up: the body
+        // ends early instead of arriving whole.
+        let (_d, p) = start_fast(FAST);
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        s.write_all(b"GET /big.ts HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut total = 0usize;
+        let mut buf = [0u8; 256];
+        let started = Instant::now();
+        while started.elapsed() < FAST.response + Duration::from_secs(3) {
+            total += s.read(&mut buf).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        total += rest.len();
+        assert!(total < 32 * 1024 * 1024, "whole body sent to a slow reader");
+    }
+
+    #[test]
+    fn large_header_section_is_accepted() {
+        // A large but valid header section (under MAX_HEAD) is read whole.
+        let (_d, p) = start();
+        let filler = format!("X-Pad: {}\r\n", "a".repeat(1000)).repeat(7);
+        let (st, _, body) = raw(p, &format!("GET /live.m3u8 HTTP/1.1\r\n{filler}\r\n"));
+        assert!(st.contains("200"), "{st}");
+        assert_eq!(body, b"#EXTM3U\n");
     }
 }

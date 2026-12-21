@@ -23,6 +23,8 @@ const MAX_PICTURE_BYTES: usize = 256 << 20;
 /// Largest picture decoded, in pixels: 100 MP covers 48 MP phone photos and
 /// big panoramas; larger files are skipped instead of exhausting memory.
 const MAX_PICTURE_PIXELS: i64 = 100_000_000;
+/// Most tiles accepted in one HEIF grid (phones use under 100).
+const MAX_GRID_TILES: usize = 1024;
 
 pub enum Chunk {
     Video(frame::Video),
@@ -863,17 +865,28 @@ fn tile_grid_picture(
     let matrix = ictx
         .stream(grid.tiles[0].0)
         .and_then(|st| stream_matrix(&st));
+    if grid.tiles.len() > MAX_GRID_TILES {
+        bail!("HEIF grid of {} tiles is too many", grid.tiles.len());
+    }
     let mut decoders = std::collections::HashMap::new();
+    let mut tile_pixels: i64 = 0;
     for &(i, x, y) in &grid.tiles {
         let st = ictx.stream(i).context("missing tile stream")?;
-        let dec = codec::context::Context::from_parameters(st.parameters())?
-            .decoder()
-            .video()?;
+        let mut ctx = codec::context::Context::from_parameters(st.parameters())?;
+        // Same limits as a single picture, for each tile and for all tiles
+        // together: the grid is decoded tile by tile into one canvas.
+        // SAFETY: plain field reads/writes on a context not yet opened.
+        let (w, h) = unsafe { ((*ctx.as_ptr()).width as i64, (*ctx.as_ptr()).height as i64) };
+        tile_pixels = tile_pixels.saturating_add(w.max(0).saturating_mul(h.max(0)));
+        if tile_pixels > MAX_PICTURE_PIXELS {
+            bail!("HEIF tiles total over {MAX_PICTURE_PIXELS} pixels");
+        }
+        unsafe { (*ctx.as_mut_ptr()).max_pixels = MAX_PICTURE_PIXELS };
+        let dec = ctx.decoder().video()?;
         decoders.insert(i, (dec, x, y, st.time_base()));
     }
     let mut canvas = black_frame(cw as u32, ch as u32);
     let mut placed = std::collections::HashSet::new();
-    let mut frames: Vec<(frame::Video, i32, i32, Rational)> = Vec::new();
     for (s, pkt) in ictx.packets() {
         let i = s.index();
         let Some((dec, x, y, tb)) = decoders.get_mut(&i) else {
@@ -882,7 +895,8 @@ fn tile_grid_picture(
         dec.send_packet(&pkt).context("decoding picture tile")?;
         let mut f = frame::Video::empty();
         if dec.receive_frame(&mut f).is_ok() && placed.insert(i) {
-            frames.push((f, *x, *y, *tb));
+            // Place each tile as it decodes, so only one is held at a time.
+            blit(&mut canvas, &to_yuv420p(f, *tb)?, *x - cx, *y - cy);
         }
     }
     for (i, (dec, x, y, tb)) in decoders.iter_mut() {
@@ -892,12 +906,8 @@ fn tile_grid_picture(
         dec.send_eof()?;
         let mut f = frame::Video::empty();
         if dec.receive_frame(&mut f).is_ok() && placed.insert(*i) {
-            frames.push((f, *x, *y, *tb));
+            blit(&mut canvas, &to_yuv420p(f, *tb)?, *x - cx, *y - cy);
         }
-    }
-    for (f, x, y, tb) in frames {
-        let f = to_yuv420p(f, tb)?;
-        blit(&mut canvas, &f, x - cx, y - cy);
     }
     if placed.is_empty() {
         bail!("no HEIF tile decoded");
