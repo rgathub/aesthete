@@ -20,22 +20,30 @@
 #      - drawtext needs both since FFmpeg 6.1). None is GPL-only,
 #     so distro packages are used for speed instead of building from source.
 
-ARG DEBIAN_IMAGE=debian:trixie-slim
+# Pinned by digest so a rebuilt tag cannot change the image silently.
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 FROM ${DEBIAN_IMAGE} AS ffmpeg
+# Each tag is checked against its commit after cloning: a moved tag fails the build.
 ARG FFMPEG_VERSION=n9.1
+ARG FFMPEG_COMMIT=74e4393595cf2b5857f0da925c4e0dd74ea306e5
 ARG OPENH264_VERSION=v2.7.0
+ARG OPENH264_COMMIT=1bca62311e447fd9c39fc93de2c4b96cd5ce971c
 ARG NVCODEC_VERSION=n12.2.72.0
+ARG NVCODEC_COMMIT=c69278340ab1d5559c7d7bf0edf615dc33ddbba7
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates git build-essential pkg-config nasm meson ninja-build \
         libva-dev libdav1d-dev libwebp-dev libfreetype-dev libharfbuzz-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 RUN git clone --depth 1 --branch ${NVCODEC_VERSION} https://github.com/FFmpeg/nv-codec-headers.git \
+    && test "$(git -C nv-codec-headers rev-parse HEAD)" = "${NVCODEC_COMMIT}" \
     && make -C nv-codec-headers install PREFIX=/opt/ffmpeg
 RUN git clone --depth 1 --branch ${OPENH264_VERSION} https://github.com/cisco/openh264.git \
+    && test "$(git -C openh264 rev-parse HEAD)" = "${OPENH264_COMMIT}" \
     && make -C openh264 -j"$(nproc)" PREFIX=/opt/ffmpeg install-shared
 RUN git clone --depth 1 --branch ${FFMPEG_VERSION} https://git.ffmpeg.org/ffmpeg.git \
+    && test "$(git -C ffmpeg rev-parse HEAD)" = "${FFMPEG_COMMIT}" \
     && cd ffmpeg \
     && PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig ./configure \
         --prefix=/opt/ffmpeg \
@@ -65,8 +73,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/opt/ffmpeg/bin:$PATH
-RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
-        --default-toolchain stable --component clippy,rustfmt \
+# rustup-init and the toolchain are pinned; the installer is checked
+# against its SHA-256 before it runs.
+ARG RUSTUP_VERSION=1.29.4
+ARG RUST_TOOLCHAIN=1.100.1
+RUN arch="$(uname -m)" \
+    && case "$arch" in \
+        x86_64) sum=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 ;; \
+        aarch64) sum=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;; \
+        *) echo "unsupported architecture $arch" >&2; exit 1 ;; \
+       esac \
+    && curl -sSfo /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${arch}-unknown-linux-gnu/rustup-init" \
+    && echo "$sum  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --profile minimal \
+        --default-toolchain ${RUST_TOOLCHAIN} --component clippy,rustfmt \
+    && rm /tmp/rustup-init \
     && chmod -R a+w $RUSTUP_HOME $CARGO_HOME
 WORKDIR /src
 

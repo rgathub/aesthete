@@ -155,24 +155,40 @@ fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> 
     // bytes of it are ever buffered.
     let head_in = Deadline::new(stream.try_clone()?, limits.read, limits.read);
     let mut reader = BufReader::new(head_in).take(MAX_HEAD as u64);
+    let mut out = Deadline::new(stream, limits.response, limits.write);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if !line.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "request line too long or incomplete",
-        ));
+    match reader.read_line(&mut line) {
+        // Not UTF-8, or no newline within MAX_HEAD: answer, then close.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return write_response(&mut out, false, 400, &[], &[]);
+        }
+        Err(e) => return Err(e),
+        Ok(_) if !line.ends_with('\n') => {
+            if line.len() >= MAX_HEAD {
+                return write_response(&mut out, false, 400, &[], &[]);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "request line incomplete",
+            ));
+        }
+        Ok(_) => {}
     }
     // Skip the headers; none change the response. A head longer than
     // MAX_HEAD ends at the cap, and the request is answered from its line.
     loop {
         let mut h = String::new();
-        let n = reader.read_line(&mut h)?;
+        let n = match reader.read_line(&mut h) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return write_response(&mut out, false, 400, &[], &[]);
+            }
+            r => r?,
+        };
         if n == 0 || h == "\r\n" || h == "\n" {
             break;
         }
     }
-    let mut stream = Deadline::new(stream, limits.response, limits.write);
+    let mut stream = out;
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let head = method == "HEAD";
@@ -234,6 +250,7 @@ fn write_response(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Service Unavailable",
@@ -516,5 +533,48 @@ mod tests {
         let (st, _, body) = raw(p, &format!("GET /live.m3u8 HTTP/1.1\r\n{filler}\r\n"));
         assert!(st.contains("200"), "{st}");
         assert_eq!(body, b"#EXTM3U\n");
+    }
+
+    #[test]
+    fn non_utf8_request_is_400() {
+        let (_d, p) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        s.write_all(b"\xff\xfe / HTTP/1.1\r\n\r\n").unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        assert!(
+            buf.starts_with(b"HTTP/1.1 400 "),
+            "{:?}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[test]
+    fn non_utf8_header_is_400() {
+        let (_d, p) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nX: \xff\r\n\r\n").unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        assert!(
+            buf.starts_with(b"HTTP/1.1 400 "),
+            "{:?}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[test]
+    fn overlong_request_line_is_400() {
+        let (_d, p) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        // Exactly MAX_HEAD bytes, no newline: the server answers, then closes.
+        s.write_all(&vec![b'A'; MAX_HEAD]).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        assert!(
+            buf.starts_with(b"HTTP/1.1 400 "),
+            "{:?}",
+            String::from_utf8_lossy(&buf)
+        );
     }
 }

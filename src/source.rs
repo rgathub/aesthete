@@ -813,6 +813,22 @@ impl PictureSource {
 /// group. Decode every tile and assemble the cropped picture as yuv420p,
 /// with the first tile's display matrix (rotation) if it has one. `None`
 /// when the file has no tile grid.
+/// Limits of a HEIF tile grid, checked before any tile is decoded: at most
+/// MAX_GRID_TILES tiles, and all tiles together no more pixels than one
+/// picture may have. Sizes are the tiles' header sizes.
+fn check_grid_tiles(count: usize, sizes: &[(i64, i64)]) -> anyhow::Result<()> {
+    if count > MAX_GRID_TILES {
+        bail!("HEIF grid of {count} tiles is too many (limit {MAX_GRID_TILES})");
+    }
+    let total = sizes.iter().fold(0i64, |t, &(w, h)| {
+        t.saturating_add(w.max(0).saturating_mul(h.max(0)))
+    });
+    if total > MAX_PICTURE_PIXELS {
+        bail!("HEIF tiles total {total} pixels (limit {MAX_PICTURE_PIXELS})");
+    }
+    Ok(())
+}
+
 fn tile_grid_picture(
     ictx: &mut format::context::Input,
 ) -> anyhow::Result<Option<(frame::Video, Option<[i32; 9]>)>> {
@@ -865,25 +881,24 @@ fn tile_grid_picture(
     let matrix = ictx
         .stream(grid.tiles[0].0)
         .and_then(|st| stream_matrix(&st));
-    if grid.tiles.len() > MAX_GRID_TILES {
-        bail!("HEIF grid of {} tiles is too many", grid.tiles.len());
-    }
     let mut decoders = std::collections::HashMap::new();
-    let mut tile_pixels: i64 = 0;
-    for &(i, x, y) in &grid.tiles {
+    let mut ctxs = Vec::with_capacity(grid.tiles.len().min(MAX_GRID_TILES + 1));
+    let mut sizes = Vec::with_capacity(ctxs.capacity());
+    for &(i, x, y) in grid.tiles.iter().take(MAX_GRID_TILES + 1) {
         let st = ictx.stream(i).context("missing tile stream")?;
-        let mut ctx = codec::context::Context::from_parameters(st.parameters())?;
-        // Same limits as a single picture, for each tile and for all tiles
-        // together: the grid is decoded tile by tile into one canvas.
-        // SAFETY: plain field reads/writes on a context not yet opened.
-        let (w, h) = unsafe { ((*ctx.as_ptr()).width as i64, (*ctx.as_ptr()).height as i64) };
-        tile_pixels = tile_pixels.saturating_add(w.max(0).saturating_mul(h.max(0)));
-        if tile_pixels > MAX_PICTURE_PIXELS {
-            bail!("HEIF tiles total over {MAX_PICTURE_PIXELS} pixels");
-        }
+        let ctx = codec::context::Context::from_parameters(st.parameters())?;
+        // SAFETY: plain field reads on a context not yet opened.
+        sizes.push(unsafe { ((*ctx.as_ptr()).width as i64, (*ctx.as_ptr()).height as i64) });
+        ctxs.push((i, x, y, st.time_base(), ctx));
+    }
+    check_grid_tiles(grid.tiles.len(), &sizes)?;
+    for (i, x, y, tb, mut ctx) in ctxs {
+        // Same per-picture limit for each tile, enforced again by FFmpeg
+        // before it allocates, in case the stream header had no size.
+        // SAFETY: plain field write on a context not yet opened.
         unsafe { (*ctx.as_mut_ptr()).max_pixels = MAX_PICTURE_PIXELS };
         let dec = ctx.decoder().video()?;
-        decoders.insert(i, (dec, x, y, st.time_base()));
+        decoders.insert(i, (dec, x, y, tb));
     }
     let mut canvas = black_frame(cw as u32, ch as u32);
     let mut placed = std::collections::HashSet::new();
@@ -1412,6 +1427,33 @@ mod tests {
     }
 
     #[test]
+    fn grid_with_too_many_tiles_is_refused() {
+        let sizes = vec![(16, 16); MAX_GRID_TILES + 1];
+        let err = check_grid_tiles(sizes.len(), &sizes).unwrap_err();
+        assert!(err.to_string().contains("too many"), "{err}");
+        // The count alone decides, even when the header sizes are tiny.
+        assert!(check_grid_tiles(1_000_000, &[]).is_err());
+    }
+
+    #[test]
+    fn grid_tiles_over_the_pixel_limit_are_refused() {
+        // Two tiles that each pass the per-picture limit but not together.
+        let half = MAX_PICTURE_PIXELS / 2 + 1;
+        assert!(check_grid_tiles(2, &[(half, 1), (half, 1)]).is_err());
+        // Overflowing sizes saturate instead of wrapping to a small total.
+        assert!(check_grid_tiles(1, &[(i64::MAX, i64::MAX)]).is_err());
+        assert!(check_grid_tiles(2, &[(i64::MAX, 2), (i64::MAX, 2)]).is_err());
+    }
+
+    #[test]
+    fn ordinary_grids_pass() {
+        // A 48 MP phone photo: 8x6 tiles of 512x512 fit easily.
+        assert!(check_grid_tiles(48, &vec![(512, 512); 48]).is_ok());
+        // Negative header sizes count as zero, not as a reduction.
+        assert!(check_grid_tiles(2, &[(-5, 10), (100, 100)]).is_ok());
+    }
+
+    #[test]
     fn heic_tile_grid_is_assembled() {
         // testdata/grid.heic: 1024x512, left half black, right half white,
         // stored as a 4x2 grid of 256x256 HEVC tiles (made with libheif's
@@ -1430,6 +1472,33 @@ mod tests {
             luma(f, (W - 10) as usize, 2) < 40,
             "letterboxed, not cropped"
         );
+    }
+
+    #[test]
+    fn heic_tile_size_comes_from_the_bitstream() {
+        // check_grid_tiles sees the sizes FFmpeg reports for each tile. Those
+        // come from the HEVC bitstream, not the container's ispe box, so a
+        // file cannot hide large tiles (or fake huge ones) by lying there:
+        // grid.heic with its tile ispe rewritten to 8000x8000 still decodes
+        // as 256x256 tiles into the same picture.
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grid.heic");
+        let mut d = std::fs::read(src).unwrap();
+        let at = d
+            .windows(16)
+            .position(|w| &w[..4] == b"ispe" && w[8..16] == [0, 0, 1, 0, 0, 0, 1, 0])
+            .expect("tile ispe box");
+        d[at + 8..at + 16].copy_from_slice(&[0, 0, 0x1f, 0x40, 0, 0, 0x1f, 0x40]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lying.heic");
+        std::fs::write(&path, &d).unwrap();
+        let mut ictx = format::input(&path).unwrap();
+        for st in ictx.streams() {
+            let ctx = codec::context::Context::from_parameters(st.parameters()).unwrap();
+            // SAFETY: plain field reads on a context not yet opened.
+            let (w, h) = unsafe { ((*ctx.as_ptr()).width, (*ctx.as_ptr()).height) };
+            assert_eq!((w, h), (256, 256), "stream {}", st.index());
+        }
+        assert!(tile_grid_picture(&mut ictx).unwrap().is_some());
     }
 
     #[test]
