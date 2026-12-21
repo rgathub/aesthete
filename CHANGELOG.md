@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Docs: `ARCHITECTURE.md` describes how the scanner, show loop, sources, sink,
+  HTTP server and watchdog fit together, and the reasons for the main design
+  choices.
 - Security: the player page has a Content-Security-Policy that allows only its
   own files, and its script and style moved to `/player.js` and `/player.css`.
   Every response has `X-Content-Type-Options: nosniff`.
