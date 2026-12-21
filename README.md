@@ -282,7 +282,7 @@ release workflow built them. To check one with the [GitHub CLI](https://cli.gith
 in the version you use:
 
 ```sh
-version=0.7.0
+version=0.6.1
 gh attestation verify "oci://ghcr.io/rgathub/aesthete:$version" --repo rgathub/aesthete \
   --signer-workflow rgathub/aesthete/.github/workflows/release.yml \
   --source-ref "refs/tags/v$version"
