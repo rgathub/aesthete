@@ -1,0 +1,3 @@
+HEAD /live.m3u8?x=1 HTTP/1.1
+Host: tv
+

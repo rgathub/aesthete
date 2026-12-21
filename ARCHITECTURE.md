@@ -60,6 +60,7 @@ covers the development workflow.
 | `scanner.rs` | Walks the media folder, and decides from the file extension whether each item is a picture or a video. |
 | `show.rs` | The show loop: ordering, pacing, audio alignment, skipping and placeholders. |
 | `source.rs` | Decodes one item into output-ready frames and audio. |
+| `exif.rs` | Reads the EXIF orientation tag from a picture file's bytes. |
 | `caption.rs` | Expands the `CAPTION` template for one item: path, file name, position and count in the pass, and the source size. |
 | `sink.rs` | The single long-lived encoder and HLS muxer. |
 | `encoder.rs` | Encoder candidates and the shared H.264 encoder setup. |
@@ -218,10 +219,12 @@ Everything builds in Docker (`docker/Dockerfile`). The stages are:
 | `build` | `cargo build --release --locked`. |
 | `runtime` | Debian slim with the FFmpeg shared libraries, the Intel and AMD VA-API drivers, and the binary. It runs as a non-root user in the `video` and `render` groups, with a `HEALTHCHECK`. NVIDIA libraries are not shipped: the NVIDIA container runtime mounts them in. |
 
-GitHub Actions run four workflows; each action is pinned to a commit SHA:
+GitHub Actions run five workflows; each action is pinned to a commit SHA:
 
 - **`ci.yml`:** format, clippy and tests in the dev image, plus a runtime image build and
   `scripts/smoke-test.sh`.
+- **`fuzz.yml`:** runs the fuzz targets with ClusterFuzzLite, briefly on pull requests that
+  can affect them and for longer every week.
 - **`audit.yml`:** `cargo audit` of the dependencies.
 - **`release.yml`:** runs on a `v*` tag. It checks that the tag matches the version in
   `Cargo.toml`, then builds, tests and smoke-tests the image with a read-only token. A
@@ -236,5 +239,7 @@ Sources decode small generated media, and fixtures in `testdata/`. The sink test
 real HLS output with the software encoder. The server tests make real HTTP requests on
 loopback, including slow clients and oversized requests. Tests that need a VA-API or
 NVIDIA GPU are marked `#[ignore]`; run them with `--ignored` on a host that has one.
+The fuzz targets in `fuzz/` feed damaged requests to the HTTP server and damaged pictures
+to the EXIF reader. They include those two source files directly, so they need no FFmpeg.
 `scripts/smoke-test.sh` starts the runtime image with generated media, and checks the
 playlist, a segment, the player page and the health status.

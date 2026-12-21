@@ -1,6 +1,7 @@
 mod caption;
 mod config;
 mod encoder;
+mod exif;
 mod scanner;
 mod server;
 mod show;

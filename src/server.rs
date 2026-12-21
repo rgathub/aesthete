@@ -35,10 +35,10 @@ const RESPONSE_DEADLINE: Duration = Duration::from_secs(90);
 
 /// Time limits of one connection; tests use shorter ones.
 #[derive(Clone, Copy)]
-struct Limits {
-    read: Duration,
-    write: Duration,
-    response: Duration,
+pub(crate) struct Limits {
+    pub(crate) read: Duration,
+    pub(crate) write: Duration,
+    pub(crate) response: Duration,
 }
 
 const LIMITS: Limits = Limits {
@@ -204,8 +204,8 @@ impl Write for Deadline {
     }
 }
 
-/// Serve one request, then close the connection.
-fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> {
+/// Serve one request, then close the connection. Also called by the fuzz target.
+pub(crate) fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> {
     // The whole head must arrive within `limits.read`, and at most MAX_HEAD
     // bytes of it are ever buffered.
     let head_in = Deadline::new(stream.try_clone()?, limits.read, limits.read);

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Fuzz targets for the HTTP server and the EXIF orientation reader, run by GitHub
+  Actions with ClusterFuzzLite.
+
 ## [0.6.1] - 2026-12-21
 
 - Docs: the README's Unraid section starts with installing aesthete from

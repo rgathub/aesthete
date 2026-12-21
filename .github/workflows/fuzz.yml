@@ -1,0 +1,43 @@
+name: Fuzzing
+
+# Runs the fuzz targets in fuzz/ with ClusterFuzzLite: briefly on pull requests
+# that can affect them, and for longer every week.
+on:
+  pull_request:
+    paths:
+      - "src/exif.rs"
+      - "src/server.rs"
+      - "web/**"
+      - "fuzz/**"
+      - ".clusterfuzzlite/**"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "29 4 * * 3" # fuzz
+    - cron: "29 4 * * 4" # prune the saved corpus, which otherwise only grows
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # download the corpus saved by earlier runs
+    steps:
+      - uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          github-token: ${{ github.token }}
+      - uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        with:
+          language: rust
+          github-token: ${{ github.token }}
+          mode: ${{ github.event_name == 'pull_request' && 'code-change' || github.event.schedule == '29 4 * * 4' && 'prune' || 'batch' }}
+          fuzz-seconds: ${{ github.event_name == 'pull_request' && 240 || 1800 }}

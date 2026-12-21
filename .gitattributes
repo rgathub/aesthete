@@ -3,3 +3,4 @@
 *.jpg binary
 *.mp4 binary
 *.ts binary
+fuzz/seeds/** binary

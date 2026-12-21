@@ -1,0 +1,32 @@
+[package]
+name = "aesthete-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+anyhow = "1"
+libfuzzer-sys = "0.4"
+log = "0.4"
+tempfile = "3"
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exif_orientation"
+path = "fuzz_targets/exif_orientation.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so the main build never sees it.
+[workspace]
