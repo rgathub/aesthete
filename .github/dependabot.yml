@@ -1,7 +1,14 @@
-# Keeps the commit-pinned GitHub Actions up to date.
+# Keeps the commit-pinned GitHub Actions and the Rust crates up to date.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
