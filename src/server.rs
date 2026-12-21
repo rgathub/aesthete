@@ -13,6 +13,15 @@ use std::time::{Duration, Instant};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const HLS_JS: &[u8] = include_bytes!("../web/hls.min.js");
+const PLAYER_JS: &str = include_str!("../web/player.js");
+const PLAYER_CSS: &str = include_str!("../web/player.css");
+
+/// The player page may load only its own files. hls.js plays through
+/// MediaSource (blob: media URLs) and transmuxes in a blob: worker; the zoom
+/// check draws video frames to a canvas. No inline script or style.
+const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    connect-src 'self'; media-src 'self' blob:; worker-src 'self' blob:; \
+    img-src 'self' blob: data:; base-uri 'none'; form-action 'none'";
 
 /// A client must send its whole request head within this time...
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -254,6 +263,13 @@ fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> 
             "public, max-age=86400",
             Some(HLS_JS.into()),
         ),
+        // Revalidated like the page, so an upgrade reaches open screens.
+        "/player.js" => (
+            "application/javascript",
+            "no-cache",
+            Some(PLAYER_JS.as_bytes().into()),
+        ),
+        "/player.css" => ("text/css", "no-cache", Some(PLAYER_CSS.as_bytes().into())),
         // Read the file fully: the muxer may rewrite it.
         "/live.m3u8" => (
             "application/vnd.apple.mpegurl",
@@ -270,19 +286,20 @@ fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> 
         },
     };
     match body {
-        Some(body) => write_response(
-            &mut stream,
-            head,
-            200,
-            &[
+        Some(body) => {
+            let mut headers = vec![
                 ("Content-Type", ctype),
                 ("Cache-Control", cache),
                 // Lets players on other origins (casting pages, TV web apps)
                 // load the stream; everything served here is public anyway.
                 ("Access-Control-Allow-Origin", "*"),
-            ],
-            &body,
-        ),
+                ("X-Content-Type-Options", "nosniff"),
+            ];
+            if path == "/" {
+                headers.push(("Content-Security-Policy", PAGE_CSP));
+            }
+            write_response(&mut stream, head, 200, &headers, &body)
+        }
         None => write_response(&mut stream, false, 404, &[], &[]),
     }
 }
@@ -647,5 +664,48 @@ mod tests {
             !map.as_ref().unwrap().contains_key(&ip),
             "empty entries removed"
         );
+    }
+
+    #[test]
+    fn page_has_a_csp_without_inline_code() {
+        let (_d, p) = start();
+        let (_, h, body) = req(p, "GET", "/");
+        let csp = h
+            .lines()
+            .find_map(|l| l.strip_prefix("content-security-policy: "))
+            .expect("CSP header on the page");
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(
+            csp.contains("script-src 'self'") && !csp.contains("unsafe"),
+            "{csp}"
+        );
+        // The policy allows no inline code, so the page must have none.
+        let page = String::from_utf8_lossy(&body);
+        assert!(!page.contains("<style"), "inline style");
+        assert!(!page.contains("<script>"), "inline script");
+        for tag in [
+            "<script src=\"/hls.min.js\">",
+            "<script src=\"/player.js\">",
+            "href=\"/player.css\"",
+        ] {
+            assert!(page.contains(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn player_files_served() {
+        let (_d, p) = start();
+        let (st, h, body) = req(p, "GET", "/player.js");
+        assert!(st.contains("200") && h.contains("javascript"), "{st} {h}");
+        assert!(String::from_utf8_lossy(&body).contains("live.m3u8"));
+        let (st, h, _) = req(p, "GET", "/player.css");
+        assert!(
+            st.contains("200") && h.contains("content-type: text/css"),
+            "{st} {h}"
+        );
+        // The policy is for the page only; the stream stays plain.
+        let (_, h, _) = req(p, "GET", "/live.m3u8");
+        assert!(!h.contains("content-security-policy"), "{h}");
+        assert!(h.contains("x-content-type-options: nosniff"), "{h}");
     }
 }

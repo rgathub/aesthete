@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- Security: the player page has a Content-Security-Policy that allows only its
+  own files, and its script and style moved to `/player.js` and `/player.css`.
+  Every response has `X-Content-Type-Options: nosniff`.
+- Security: the HTTP server bounds the request head (8 KB, 10 s in total) and
+  each response (90 s), answers malformed requests with 400, and lets one
+  address hold at most 64 of its 128 connections. Videos and HEIF tile grids
+  have the same pixel limit as pictures. The Docker build pins its base image,
+  source commits and Rust toolchain.
 - Docs: the README says `FPS` must be 1–240 and the NVIDIA setup pulls the
   released image; a stale comment in the config is gone; the old design notes
   under `docs/superpowers/` are marked as history. More unit tests for EXIF
