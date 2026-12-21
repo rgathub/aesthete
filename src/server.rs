@@ -2,9 +2,11 @@
 //! Only exact routes are served; segment names must match `[A-Za-z0-9_-]+.ts`
 //! and are read from the HLS directory only.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -50,8 +52,15 @@ fn serve_with(dir: PathBuf, port: u16, limits: Limits) -> anyhow::Result<JoinHan
     Ok(std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            if INFLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
-                INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+            let ip = stream.peer_addr().map(|a| a.ip()).ok();
+            let per_ip = ip.and_then(PeerSlot::take);
+            if ip.is_none()
+                || per_ip.is_none()
+                || INFLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT
+            {
+                if per_ip.is_some() {
+                    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+                }
                 let mut d = Deadline::new(stream, Duration::from_secs(1), Duration::from_secs(1));
                 let _ = write_response(&mut d, false, 503, &[], &[]);
                 continue;
@@ -61,6 +70,7 @@ fn serve_with(dir: PathBuf, port: u16, limits: Limits) -> anyhow::Result<JoinHan
             // client can keep it.
             std::thread::spawn(move || {
                 let _slot = Slot; // released even if `handle` panics
+                let _per_ip = per_ip;
                 if let Err(e) = handle(stream, &dir, limits) {
                     log::debug!("HTTP connection ended: {e}");
                 }
@@ -86,6 +96,42 @@ fn is_segment_name(name: &str) -> bool {
 const MAX_INFLIGHT: usize = 128;
 
 static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Most connections one address may hold, so a single client cannot take
+/// every slot. Half the global cap: behind a proxy that hides client
+/// addresses, all viewers share this one budget.
+const MAX_PER_IP: usize = MAX_INFLIGHT / 2;
+
+static PER_IP: Mutex<Option<HashMap<IpAddr, usize>>> = Mutex::new(None);
+
+/// One connection counted against its address; released when dropped.
+struct PeerSlot(IpAddr);
+
+impl PeerSlot {
+    fn take(ip: IpAddr) -> Option<Self> {
+        let mut map = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.get_or_insert_with(HashMap::new).entry(ip).or_insert(0);
+        if *n >= MAX_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self(ip))
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut map = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_mut()
+            && let Some(n) = m.get_mut(&self.0)
+        {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
 
 /// Releases one `INFLIGHT` slot when dropped.
 struct Slot;
@@ -575,6 +621,31 @@ mod tests {
             buf.starts_with(b"HTTP/1.1 400 "),
             "{:?}",
             String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[test]
+    fn one_address_cannot_take_every_slot() {
+        // A test-only address, so the sockets of other tests do not count.
+        let ip: IpAddr = "10.255.0.1".parse().unwrap();
+        let held: Vec<_> = (0..MAX_PER_IP)
+            .map(|_| PeerSlot::take(ip).unwrap())
+            .collect();
+        assert!(PeerSlot::take(ip).is_none(), "over the per-address cap");
+        let other: IpAddr = "10.255.0.2".parse().unwrap();
+        assert!(
+            PeerSlot::take(other).is_some(),
+            "other addresses unaffected"
+        );
+        drop(held);
+        assert!(
+            PeerSlot::take(ip).is_some(),
+            "slots come back when released"
+        );
+        let map = PER_IP.lock().unwrap();
+        assert!(
+            !map.as_ref().unwrap().contains_key(&ip),
+            "empty entries removed"
         );
     }
 }

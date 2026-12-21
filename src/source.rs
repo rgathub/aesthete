@@ -1042,9 +1042,21 @@ impl VideoSource {
         let v_idx = vst.index();
         let v_tb = vst.time_base();
         let st_matrix = stream_matrix(&vst);
-        let vdec = codec::context::Context::from_parameters(vst.parameters())?
-            .decoder()
-            .video()?;
+        let mut vctx = codec::context::Context::from_parameters(vst.parameters())?;
+        // The same frame size limit as pictures (8K video is 33 MP): refuse
+        // from the header, and FFmpeg checks again before allocating.
+        // SAFETY: plain field reads/writes on a context not yet opened.
+        let (w, h) = unsafe {
+            (
+                (*vctx.as_ptr()).width as i64,
+                (*vctx.as_ptr()).height as i64,
+            )
+        };
+        if w * h > MAX_PICTURE_PIXELS {
+            bail!("video of {w}x{h} is too large (limit {MAX_PICTURE_PIXELS} pixels)");
+        }
+        unsafe { (*vctx.as_mut_ptr()).max_pixels = MAX_PICTURE_PIXELS };
+        let vdec = vctx.decoder().video()?;
         let audio = match ictx.streams().best(media::Type::Audio) {
             Some(ast) => {
                 let idx = ast.index();
