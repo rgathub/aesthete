@@ -277,6 +277,19 @@ by Dependabot.
 
 The image is public: `docker pull ghcr.io/rgathub/aesthete:latest` works without signing in.
 
+Images released after 0.6.0 have signed build provenance, which shows that this repository's
+release workflow built them. To check one with the [GitHub CLI](https://cli.github.com/), put
+in the version you use:
+
+```sh
+version=0.7.0
+gh attestation verify "oci://ghcr.io/rgathub/aesthete:$version" --repo rgathub/aesthete \
+  --signer-workflow rgathub/aesthete/.github/workflows/release.yml \
+  --source-ref "refs/tags/v$version"
+```
+
+Docker and Unraid don't check this themselves when they pull the image.
+
 ## Licence
 
 aesthete is MIT-licensed (see `LICENSE`). The image also contains FFmpeg (LGPL-2.1-or-later,
