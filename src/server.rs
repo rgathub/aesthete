@@ -2,9 +2,11 @@
 //! Only exact routes are served; segment names must match `[A-Za-z0-9_-]+.ts`
 //! and are read from the HLS directory only.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -50,8 +52,15 @@ fn serve_with(dir: PathBuf, port: u16, limits: Limits) -> anyhow::Result<JoinHan
     Ok(std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            if INFLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT {
-                INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+            let ip = stream.peer_addr().map(|a| a.ip()).ok();
+            let per_ip = ip.and_then(PeerSlot::take);
+            if ip.is_none()
+                || per_ip.is_none()
+                || INFLIGHT.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT
+            {
+                if per_ip.is_some() {
+                    INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+                }
                 let mut d = Deadline::new(stream, Duration::from_secs(1), Duration::from_secs(1));
                 let _ = write_response(&mut d, false, 503, &[], &[]);
                 continue;
@@ -61,6 +70,7 @@ fn serve_with(dir: PathBuf, port: u16, limits: Limits) -> anyhow::Result<JoinHan
             // client can keep it.
             std::thread::spawn(move || {
                 let _slot = Slot; // released even if `handle` panics
+                let _per_ip = per_ip;
                 if let Err(e) = handle(stream, &dir, limits) {
                     log::debug!("HTTP connection ended: {e}");
                 }
@@ -86,6 +96,42 @@ fn is_segment_name(name: &str) -> bool {
 const MAX_INFLIGHT: usize = 128;
 
 static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Most connections one address may hold, so a single client cannot take
+/// every slot. Half the global cap: behind a proxy that hides client
+/// addresses, all viewers share this one budget.
+const MAX_PER_IP: usize = MAX_INFLIGHT / 2;
+
+static PER_IP: Mutex<Option<HashMap<IpAddr, usize>>> = Mutex::new(None);
+
+/// One connection counted against its address; released when dropped.
+struct PeerSlot(IpAddr);
+
+impl PeerSlot {
+    fn take(ip: IpAddr) -> Option<Self> {
+        let mut map = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
+        let n = map.get_or_insert_with(HashMap::new).entry(ip).or_insert(0);
+        if *n >= MAX_PER_IP {
+            return None;
+        }
+        *n += 1;
+        Some(Self(ip))
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut map = PER_IP.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_mut()
+            && let Some(n) = m.get_mut(&self.0)
+        {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
 
 /// Releases one `INFLIGHT` slot when dropped.
 struct Slot;
@@ -155,24 +201,40 @@ fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> 
     // bytes of it are ever buffered.
     let head_in = Deadline::new(stream.try_clone()?, limits.read, limits.read);
     let mut reader = BufReader::new(head_in).take(MAX_HEAD as u64);
+    let mut out = Deadline::new(stream, limits.response, limits.write);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
-    if !line.ends_with('\n') {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "request line too long or incomplete",
-        ));
+    match reader.read_line(&mut line) {
+        // Not UTF-8, or no newline within MAX_HEAD: answer, then close.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return write_response(&mut out, false, 400, &[], &[]);
+        }
+        Err(e) => return Err(e),
+        Ok(_) if !line.ends_with('\n') => {
+            if line.len() >= MAX_HEAD {
+                return write_response(&mut out, false, 400, &[], &[]);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "request line incomplete",
+            ));
+        }
+        Ok(_) => {}
     }
     // Skip the headers; none change the response. A head longer than
     // MAX_HEAD ends at the cap, and the request is answered from its line.
     loop {
         let mut h = String::new();
-        let n = reader.read_line(&mut h)?;
+        let n = match reader.read_line(&mut h) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return write_response(&mut out, false, 400, &[], &[]);
+            }
+            r => r?,
+        };
         if n == 0 || h == "\r\n" || h == "\n" {
             break;
         }
     }
-    let mut stream = Deadline::new(stream, limits.response, limits.write);
+    let mut stream = out;
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let head = method == "HEAD";
@@ -234,6 +296,7 @@ fn write_response(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Service Unavailable",
@@ -516,5 +579,73 @@ mod tests {
         let (st, _, body) = raw(p, &format!("GET /live.m3u8 HTTP/1.1\r\n{filler}\r\n"));
         assert!(st.contains("200"), "{st}");
         assert_eq!(body, b"#EXTM3U\n");
+    }
+
+    #[test]
+    fn non_utf8_request_is_400() {
+        let (_d, p) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        s.write_all(b"\xff\xfe / HTTP/1.1\r\n\r\n").unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        assert!(
+            buf.starts_with(b"HTTP/1.1 400 "),
+            "{:?}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[test]
+    fn non_utf8_header_is_400() {
+        let (_d, p) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nX: \xff\r\n\r\n").unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        assert!(
+            buf.starts_with(b"HTTP/1.1 400 "),
+            "{:?}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[test]
+    fn overlong_request_line_is_400() {
+        let (_d, p) = start();
+        let mut s = TcpStream::connect(("127.0.0.1", p)).unwrap();
+        // Exactly MAX_HEAD bytes, no newline: the server answers, then closes.
+        s.write_all(&vec![b'A'; MAX_HEAD]).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        assert!(
+            buf.starts_with(b"HTTP/1.1 400 "),
+            "{:?}",
+            String::from_utf8_lossy(&buf)
+        );
+    }
+
+    #[test]
+    fn one_address_cannot_take_every_slot() {
+        // A test-only address, so the sockets of other tests do not count.
+        let ip: IpAddr = "10.255.0.1".parse().unwrap();
+        let held: Vec<_> = (0..MAX_PER_IP)
+            .map(|_| PeerSlot::take(ip).unwrap())
+            .collect();
+        assert!(PeerSlot::take(ip).is_none(), "over the per-address cap");
+        let other: IpAddr = "10.255.0.2".parse().unwrap();
+        assert!(
+            PeerSlot::take(other).is_some(),
+            "other addresses unaffected"
+        );
+        drop(held);
+        assert!(
+            PeerSlot::take(ip).is_some(),
+            "slots come back when released"
+        );
+        let map = PER_IP.lock().unwrap();
+        assert!(
+            !map.as_ref().unwrap().contains_key(&ip),
+            "empty entries removed"
+        );
     }
 }
