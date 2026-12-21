@@ -4,6 +4,9 @@
 
 - Docs: the README's Unraid section starts with installing aesthete from
   Community Applications.
+- Security: released images have signed build provenance; the README shows how to
+  check it with `gh attestation verify`. The release workflow builds and tests with
+  a read-only token and publishes from a separate job.
 
 ## [0.6.0] - 2026-12-21
 

@@ -218,13 +218,16 @@ Everything builds in Docker (`docker/Dockerfile`). The stages are:
 | `build` | `cargo build --release --locked`. |
 | `runtime` | Debian slim with the FFmpeg shared libraries, the Intel and AMD VA-API drivers, and the binary. It runs as a non-root user in the `video` and `render` groups, with a `HEALTHCHECK`. NVIDIA libraries are not shipped: the NVIDIA container runtime mounts them in. |
 
-GitHub Actions run three workflows; each action is pinned to a commit SHA:
+GitHub Actions run four workflows; each action is pinned to a commit SHA:
 
 - **`ci.yml`:** format, clippy and tests in the dev image, plus a runtime image build and
   `scripts/smoke-test.sh`.
 - **`audit.yml`:** `cargo audit` of the dependencies.
 - **`release.yml`:** runs on a `v*` tag. It checks that the tag matches the version in
-  `Cargo.toml`, then publishes `ghcr.io/rgathub/aesthete` and a GitHub release.
+  `Cargo.toml`, then builds, tests and smoke-tests the image with a read-only token. A
+  separate job, which runs none of the project's code, publishes that exact image to
+  `ghcr.io/rgathub/aesthete`, signs its build provenance and creates the GitHub release.
+- **`scorecard.yml`:** scores the repository's security practices with OpenSSF Scorecard.
 
 ## Testing
 
