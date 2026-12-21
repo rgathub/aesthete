@@ -15,6 +15,8 @@ Raspberry Pi.
 - Optional mute (`MUTE=1`) for a silent show.
 - Nothing on the network can change the show: no remote, no API, no controls.
 
+> **Testers wanted:** especially with different GPUs, NAS boxes and TVs. See [issue #21](https://github.com/rgathub/aesthete/issues/21) for what to test and how to report.
+
 ## Quick start
 
 ```sh
