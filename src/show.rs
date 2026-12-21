@@ -967,4 +967,34 @@ mod tests {
         let o = run_show(&c, &FakeClock::new(), |ev, _| matches!(ev, Event::PassEnd));
         assert_eq!(check_continuous(&o, 25), 8 * 25);
     }
+
+    #[test]
+    fn avoid_repeat_edge_cases() {
+        let items = |ns: &[&str]| -> Vec<Item> {
+            ns.iter()
+                .map(|n| Item {
+                    path: PathBuf::from(n),
+                    kind: crate::scanner::Kind::Picture,
+                })
+                .collect()
+        };
+        let names = |v: &[Item]| -> Vec<PathBuf> { v.iter().map(|i| i.path.clone()).collect() };
+
+        let mut one = items(&["a"]);
+        avoid_repeat(&mut one, Some(Path::new("a")), true);
+        assert_eq!(names(&one), names(&items(&["a"])));
+
+        let mut v = items(&["a", "b", "c"]);
+        avoid_repeat(&mut v, None, true);
+        assert_eq!(names(&v), names(&items(&["a", "b", "c"])));
+        avoid_repeat(&mut v, Some(Path::new("z")), true);
+        assert_eq!(names(&v), names(&items(&["a", "b", "c"])));
+        avoid_repeat(&mut v, Some(Path::new("b")), true);
+        assert_eq!(names(&v), names(&items(&["a", "b", "c"])));
+        // Without shuffle the order is the user's: leave it.
+        avoid_repeat(&mut v, Some(Path::new("a")), false);
+        assert_eq!(names(&v), names(&items(&["a", "b", "c"])));
+        avoid_repeat(&mut v, Some(Path::new("a")), true);
+        assert_eq!(names(&v), names(&items(&["c", "b", "a"])));
+    }
 }

@@ -2156,4 +2156,120 @@ mod tests {
             .count();
         assert!(lit > 50, "no text drawn");
     }
+
+    #[test]
+    fn filter_values_are_quoted_and_escaped() {
+        assert_eq!(escape_filter_value("plain"), r"\'plain\'");
+        assert_eq!(escape_filter_value("a'b"), r"\'a\'\\\'\'b\'");
+        assert_eq!(escape_filter_value(r"a\b"), r"\'a\\b\'");
+        assert_eq!(escape_filter_value("a,b;c[d]"), r"\'a\,b\;c\[d\]\'");
+        // Safe inside the quotes; `%` is left alone because drawtext runs
+        // with expansion=none.
+        assert_eq!(escape_filter_value("a:b%c"), r"\'a:b%c\'");
+    }
+
+    fn tiff_le(orientation: u16) -> Vec<u8> {
+        let mut t = b"II*\0".to_vec();
+        t.extend_from_slice(&8u32.to_le_bytes());
+        t.extend_from_slice(&1u16.to_le_bytes());
+        t.extend_from_slice(&0x0112u16.to_le_bytes());
+        t.extend_from_slice(&3u16.to_le_bytes());
+        t.extend_from_slice(&1u32.to_le_bytes());
+        t.extend_from_slice(&orientation.to_le_bytes());
+        t.extend_from_slice(&[0, 0]);
+        t
+    }
+
+    #[test]
+    fn tiff_orientation_reads_both_byte_orders() {
+        assert_eq!(tiff_orientation(&tiff_le(6)), Some(6));
+        let mut be = b"MM\0*".to_vec();
+        be.extend_from_slice(&8u32.to_be_bytes());
+        be.extend_from_slice(&1u16.to_be_bytes());
+        be.extend_from_slice(&0x0112u16.to_be_bytes());
+        be.extend_from_slice(&3u16.to_be_bytes());
+        be.extend_from_slice(&1u32.to_be_bytes());
+        be.extend_from_slice(&6u16.to_be_bytes());
+        be.extend_from_slice(&[0, 0]);
+        assert_eq!(tiff_orientation(&be), Some(6));
+        assert_eq!(exif_orientation(&be), Some(6));
+        // Out-of-range values come back as stored; from_exif ignores them.
+        assert_eq!(tiff_orientation(&tiff_le(0)), Some(0));
+        assert_eq!(tiff_orientation(&tiff_le(9)), Some(9));
+    }
+
+    #[test]
+    fn malformed_tiff_gives_none_without_panicking() {
+        assert_eq!(tiff_orientation(b""), None);
+        assert_eq!(tiff_orientation(b"XX*\0\x08\0\0\0"), None);
+        // IFD offset past the end.
+        assert_eq!(tiff_orientation(b"II*\0\xff\xff\0\0"), None);
+        // Zero entries.
+        assert_eq!(tiff_orientation(b"II*\0\x08\0\0\0\0\0"), None);
+        // Entry cut short.
+        assert_eq!(tiff_orientation(&tiff_le(6)[..18]), None);
+        assert_eq!(exif_orientation(b"II*"), None);
+    }
+
+    #[test]
+    fn malformed_jpeg_app1_gives_none_without_panicking() {
+        let mut ok = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let tiff = tiff_le(6);
+        ok.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        ok.extend_from_slice(b"Exif\0\0");
+        ok.extend_from_slice(&tiff);
+        assert_eq!(jpeg_exif_orientation(&ok), Some(6));
+        // APP1 length claims more than the data holds.
+        assert_eq!(jpeg_exif_orientation(&ok[..ok.len() - 4]), None);
+        // Segment lengths below 2.
+        assert_eq!(jpeg_exif_orientation(&[0xFF, 0xD8, 0xFF, 0xE1, 0, 0]), None);
+        assert_eq!(jpeg_exif_orientation(&[0xFF, 0xD8, 0xFF, 0xE1, 0, 1]), None);
+        assert_eq!(jpeg_exif_orientation(&[0xFF, 0xD8]), None);
+        assert_eq!(jpeg_exif_orientation(&[0xFF, 0xD8, 0xFF, 0xDA, 0, 2]), None);
+        assert_eq!(jpeg_exif_orientation(b"not a jpeg"), None);
+    }
+
+    #[test]
+    fn exif_orientations_map_to_filters() {
+        let expect = [
+            (1, "", false),
+            (2, "hflip", false),
+            (3, "hflip,vflip", false),
+            (4, "vflip", false),
+            (5, "transpose=cclock_flip", true),
+            (6, "transpose=clock", true),
+            (7, "transpose=clock_flip", true),
+            (8, "transpose=cclock", true),
+            (0, "", false),
+            (9, "", false),
+            (u16::MAX, "", false),
+        ];
+        for (o, filters, swaps) in expect {
+            assert_eq!(
+                Orientation::from_exif(o),
+                Orientation { filters, swaps },
+                "{o}"
+            );
+        }
+        assert_eq!(Orientation::from_exif(6).display_size(4, 3), (3, 4));
+        assert_eq!(Orientation::from_exif(3).display_size(4, 3), (4, 3));
+    }
+
+    #[test]
+    fn audio_gate_releases_in_step_with_video() {
+        ffmpeg::init().unwrap();
+        let mut g = AudioGate::new(10);
+        let mut out = VecDeque::new();
+        // No audio decoded yet and more may come: wait.
+        g.release(10, false, &mut out);
+        assert!(out.is_empty());
+        // Audio finished: fill 1 s of video with whole silent chunks.
+        g.release(10, true, &mut out);
+        assert_eq!(out.len(), RATE / CHUNK);
+        // Never ahead of the video: 2 s in total.
+        g.release(20, true, &mut out);
+        assert_eq!(out.len(), 2 * RATE / CHUNK);
+        g.release(20, true, &mut out);
+        assert_eq!(out.len(), 2 * RATE / CHUNK);
+    }
 }
