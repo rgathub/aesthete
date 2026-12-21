@@ -3,6 +3,13 @@
 Thanks for helping. Bug reports, fixes and small improvements are all welcome.
 Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
+## Triaging issues
+
+You can help without writing code by triaging issues: reproducing bug reports,
+or asking for missing details such as version numbers or steps to reproduce.
+An easy way to start is to [subscribe to aesthete on CodeTriage](https://codetriage.com/rgathub/aesthete),
+which emails you an open issue now and then.
+
 ## Reporting a bug
 
 Open an issue with the bug report form. The most useful things to include are:
