@@ -1,6 +1,7 @@
 # aesthete
 
 [![Open Source Helpers](https://codetriage.com/rgathub/aesthete/badges/users.svg)](https://codetriage.com/rgathub/aesthete)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/rgathub/aesthete/badge)](https://scorecard.dev/viewer/?uri=github.com/rgathub/aesthete)
 
 A headless slideshow server. It runs in one Docker container, plays a slideshow of the
 pictures and videos in a folder, and serves it as **one live HLS stream** that any number of
