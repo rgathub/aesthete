@@ -80,15 +80,28 @@ Both compose files cap Docker's logs at 3 × 10 MB (`logging:`).
 ## Unraid
 
 Use the released image `ghcr.io/rgathub/aesthete:latest`. It is public, so Unraid pulls it
-without signing in; there is nothing to build on the server. Run it in one of two ways.
+without signing in; there is nothing to build on the server. Run it in one of three ways.
+
+**Community Applications** (recommended). The aesthete app, from
+[rgathub/aesthete-unraid-template](https://github.com/rgathub/aesthete-unraid-template),
+fills in the port, the GPU device and every setting, with a description of each:
+
+1. In *Apps* (Community Applications), search for **aesthete** and click *Install*.
+2. Set *Media folder* to your share, for example `/mnt/user/media`.
+3. Without a GPU, clear *GPU device*: the container won't start with a `/dev/dri` that
+   doesn't exist. For NVIDIA, add `--runtime=nvidia` to *Extra Parameters* (shown in
+   *Advanced View*) and set *NVIDIA visible devices* to `all` or the GPU UUID shown by the
+   *Nvidia Driver* plugin.
+4. Click *Apply*, then open the container's *WebUI*.
 
 **Compose Manager plugin** (Community Applications → *Docker Compose Manager*): add a stack,
 paste `docker-compose.yml` (Intel/AMD/CPU) or `docker-compose.nvidia.yml`, and replace the
 placeholder `/path/to/your/media` with an absolute share path such as `/mnt/user/media`.
 Relative paths like `./media` resolve inside the plugin's project folder, not your share.
 
-**Docker template / `docker run`** (*Docker → Add Container*, repository `ghcr.io/rgathub/aesthete:latest`,
-or the equivalent command below). Settings that must be present:
+**Add Container by hand / `docker run`** (*Docker → Add Container* with no template,
+repository `ghcr.io/rgathub/aesthete:latest`, or the equivalent command below). Settings
+that must be present:
 
 | Setting | Value |
 |---------|-------|
