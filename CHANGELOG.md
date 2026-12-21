@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-21
+
 - Docs: the README's Unraid section starts with installing aesthete from
   Community Applications.
 - Security: released images have signed build provenance; the README shows how to
