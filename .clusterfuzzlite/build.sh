@@ -2,6 +2,8 @@
 # Builds the fuzz targets in fuzz/ into $OUT. ClusterFuzzLite runs this inside
 # the image built from the Dockerfile next to it.
 
+# cargo-fuzz has no --locked, so check first that the lock file is current.
+cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
 cargo fuzz build -O --debug-assertions
 
 for target in fuzz/fuzz_targets/*.rs; do

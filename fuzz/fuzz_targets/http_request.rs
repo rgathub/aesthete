@@ -1,6 +1,7 @@
 //! Sends arbitrary bytes to the HTTP server as one connection. It must never
 //! panic, must answer with a well-formed response or none, and must never
-//! serve a file from outside the segment folder.
+//! serve a file from outside the segment folder. The two `long_` seeds are over
+//! the server's 8 KB limit, which also lets the fuzzer make inputs that long.
 #![no_main]
 
 use std::io::{Read, Write};

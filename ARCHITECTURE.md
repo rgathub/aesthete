@@ -224,7 +224,8 @@ GitHub Actions run five workflows; each action is pinned to a commit SHA:
 - **`ci.yml`:** format, clippy and tests in the dev image, plus a runtime image build and
   `scripts/smoke-test.sh`.
 - **`fuzz.yml`:** runs the fuzz targets with ClusterFuzzLite, briefly on pull requests that
-  can affect them and for longer every week.
+  can affect them and for longer every week. ClusterFuzzLite's actions run container images
+  that are tagged, not pinned.
 - **`audit.yml`:** `cargo audit` of the dependencies.
 - **`release.yml`:** runs on a `v*` tag. It checks that the tag matches the version in
   `Cargo.toml`, then builds, tests and smoke-tests the image with a read-only token. A
