@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
 - Docs: `ARCHITECTURE.md` describes how the scanner, show loop, sources, sink,
   HTTP server and watchdog fit together, and the reasons for the main design
   choices.
