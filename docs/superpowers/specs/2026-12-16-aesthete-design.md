@@ -1,3 +1,5 @@
+> **Note:** this is the original design from 2026-12-16, kept for history. It may not match the current code.
+
 # aesthete — design
 
 ## Intent

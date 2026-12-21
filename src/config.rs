@@ -42,8 +42,6 @@ pub struct Config {
 /// RAM-backed `/dev/shm`, present in every container.
 pub const DEFAULT_HLS_DIR: &str = "/dev/shm/hls";
 
-/// The segment folder as the `--healthcheck` probe sees it: it runs without
-/// the server's arguments, so only `HLS_DIR` can move it.
 /// Where the running server notes its real segment folder, so the
 /// `--healthcheck` probe (started by Docker without the server's flags)
 /// checks the right place even when `--hls-dir` was used.
@@ -382,5 +380,27 @@ mod tests {
         with_env(&[("HLS_DIR", "/tmp/hls")], || {
             assert_eq!(hls_dir_from_env(), PathBuf::from("/tmp/hls"))
         });
+    }
+
+    #[test]
+    fn bool_spellings() {
+        for s in ["1", "true", "TRUE", "Yes", "on"] {
+            assert_eq!(parse_bool(s), Ok(true), "{s}");
+        }
+        for s in ["0", "false", "No", "OFF", ""] {
+            assert_eq!(parse_bool(s), Ok(false), "{s}");
+        }
+        for s in ["2", "y", "n", "enable", " 1"] {
+            assert!(parse_bool(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn fps_must_be_1_to_240() {
+        assert!(with_env(&[], || parse(&["--fps", "0"])).is_err());
+        assert!(with_env(&[], || parse(&["--fps", "241"])).is_err());
+        assert_eq!(with_env(&[], || parse(&["--fps", "1"]).unwrap()).fps, 1);
+        assert_eq!(with_env(&[], || parse(&["--fps", "240"]).unwrap()).fps, 240);
+        assert!(with_env(&[("FPS", "241")], || parse(&[])).is_err());
     }
 }

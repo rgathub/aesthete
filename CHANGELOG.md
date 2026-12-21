@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- Docs: the README says `FPS` must be 1–240 and the NVIDIA setup pulls the
+  released image; a stale comment in the config is gone; the old design notes
+  under `docs/superpowers/` are marked as history. More unit tests for EXIF
+  orientation parsing, filter escaping, the audio gate, settings parsing,
+  shuffle and natural sorting.
+
 ## [0.5.0] - 2026-12-19
 
 - The browser page has mute and full screen buttons at the bottom right. They

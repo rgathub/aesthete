@@ -300,4 +300,33 @@ mod tests {
         sorted.sort();
         assert_eq!(sorted, input);
     }
+
+    #[test]
+    fn natural_cmp_edge_cases() {
+        use Ordering::*;
+        // Leading zeros: same value, so the raw strings break the tie.
+        assert_eq!(natural_cmp("img007", "img7"), Less);
+        assert_eq!(natural_cmp("img007", "img8"), Less);
+        assert_eq!(natural_cmp("img010", "img9"), Greater);
+        assert_eq!(natural_cmp("img0", "img00"), Less);
+        // Case-insensitive, raw tie-break keeps a total order.
+        assert_eq!(natural_cmp("apple", "Banana"), Less);
+        assert_eq!(natural_cmp("Apple", "apple"), Less);
+        assert_eq!(natural_cmp("a", "a"), Equal);
+        // Digit runs longer than any integer type.
+        assert_eq!(
+            natural_cmp("x99999999999999999999999", "x100000000000000000000000"),
+            Less
+        );
+        assert_eq!(
+            natural_cmp(
+                "x123456789012345678901234567890b",
+                "x123456789012345678901234567890a"
+            ),
+            Greater
+        );
+        // Prefixes sort first; digits before letters.
+        assert_eq!(natural_cmp("a", "a1"), Less);
+        assert_eq!(natural_cmp("1", "a"), Less);
+    }
 }

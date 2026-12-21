@@ -60,8 +60,11 @@ Install the NVIDIA driver and the
 on the host (on Unraid: the *Nvidia Driver* plugin), then:
 
 ```sh
-docker compose -f docker-compose.nvidia.yml up -d --build
+docker compose -f docker-compose.nvidia.yml pull && docker compose -f docker-compose.nvidia.yml up -d
 ```
+
+This pulls the released image, as in the [Quick start](#quick-start). To build it yourself
+instead, run `docker compose -f docker-compose.nvidia.yml up -d --build`.
 
 The image ships no NVIDIA libraries: `libcuda` and `libnvidia-encode` are mounted in by the
 NVIDIA container runtime, which the compose file requests with the `video` and `compute`
@@ -128,7 +131,7 @@ Every setting is an environment variable with a matching command-line option
 | `ENCODER`    | `--encoder`    | `auto`      | `auto`, `vaapi`, `nvenc` or `software`. |
 | `GPU`        | `--gpu`        | unset       | Which GPU: a render node such as `/dev/dri/renderD129` for VA-API, or an index such as `1` for NVIDIA. |
 | `RESOLUTION` | `--resolution` | `1920x1080` | Output size, `WIDTHxHEIGHT`, both even. |
-| `FPS`        | `--fps`        | `30`        | Output frame rate. |
+| `FPS`        | `--fps`        | `30`        | Output frame rate, 1–240. |
 | `CAPTION`    | `--caption`    | unset       | Caption line burned into the picture (see below). |
 | `PORT`       | `--port`       | `8080`      | HTTP port inside the container. |
 | `HLS_DIR`    | `--hls-dir`    | `/dev/shm/hls` | Folder for the live segments. The default is RAM (Docker's `/dev/shm`, no setup needed, uses about 10 MB); `/tmp/hls` writes them to disk instead. The log shows which, and how much room is left. |
