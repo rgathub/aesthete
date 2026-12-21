@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Docs: the README's Unraid section starts with installing aesthete from
+  Community Applications.
+
 ## [0.6.0] - 2026-12-21
 
 - Docs: `ARCHITECTURE.md` describes how the scanner, show loop, sources, sink,
