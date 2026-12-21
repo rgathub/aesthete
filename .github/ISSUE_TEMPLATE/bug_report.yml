@@ -1,0 +1,75 @@
+name: Bug report
+description: Something in aesthete doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Security problems should go through the repository's
+        **Security** tab instead, as described in SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: How do you run aesthete?
+      options:
+        - docker compose (docker-compose.yml)
+        - docker compose (docker-compose.nvidia.yml)
+        - docker run
+        - Unraid
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Image tag or version
+      placeholder: e.g. ghcr.io/rgathub/aesthete:0.5.0
+    validations:
+      required: true
+  - type: dropdown
+    id: encoder
+    attributes:
+      label: Encoder in use
+      description: Run `docker logs aesthete | grep encoder` to see which was chosen.
+      options:
+        - VA-API (Intel/AMD)
+        - NVENC (NVIDIA)
+        - Software (OpenH264)
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Host, GPU and OS
+      placeholder: e.g. Unraid 7.1, Intel i5-12400 iGPU
+  - type: input
+    id: player
+    attributes:
+      label: Player or screen
+      description: Where you watch the stream, if the problem is on the viewing side.
+      placeholder: e.g. Firefox 140, VLC on Fire TV, mpv on a Raspberry Pi 4
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings
+      description: The environment variables or options you set. Remove any private paths you don't want to share.
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log output
+      description: The log lines around the problem, with `RUST_LOG=debug` if you can.
+      render: text
+  - type: textarea
+    id: media
+    attributes:
+      label: Media involved
+      description: If one file causes it, describe it (format, resolution, codec). Please don't attach files you don't want public.
