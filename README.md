@@ -90,13 +90,13 @@ fills in the port, the GPU and every setting, with a description of each:
 1. In *Apps* (Community Applications), search for **aesthete**, click *Install* and choose CPU only,
    Intel or AMD GPU, or NVIDIA GPU (needs the *Nvidia Driver* plugin).
 2. Set *Media folder* to your share, for example `/mnt/user/media`.
-3. With several NVIDIA GPUs, set *NVIDIA visible devices* (shown in *Advanced View*) to the
-   UUID of the one to use, shown by the *Nvidia Driver* plugin.
+3. With several NVIDIA GPUs, set *NVIDIA visible devices* (under *Show more settings*) to
+   the UUID of the one to use, shown by the *Nvidia Driver* plugin.
 4. Click *Apply*, then open the container's *WebUI*.
 
 If you installed it with the earlier template, which had a *GPU device* field, and the
 container won't start because the server has no `/dev/dri`: edit the container and remove
-that field with its *Remove* button. Clearing it is not enough.
+that field with its *Remove* button, then click *Apply*. Clearing it is not enough.
 
 **Compose Manager plugin** (Community Applications → *Docker Compose Manager*): add a stack,
 paste `docker-compose.yml` (Intel/AMD/CPU) or `docker-compose.nvidia.yml`, and replace the
