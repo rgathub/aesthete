@@ -216,7 +216,7 @@ Everything builds in Docker (`docker/Dockerfile`). The stages are:
 |-------|----------|
 | `ffmpeg` | Debian trixie-slim (pinned by digest). It builds nv-codec-headers, OpenH264 and FFmpeg from source, each pinned to a commit, then checks that the build is LGPL and that the expected encoders and `drawtext` are present. |
 | `dev` | Adds the Rust toolchain (rustup-init verified by SHA-256, with a pinned version). Used for `cargo` through `docker-compose.dev.yml`. |
-| `build` | `cargo build --release --locked`. |
+| `build` | `cargo build --release --locked`, with the dependencies compiled in a layer of their own. |
 | `runtime` | Debian slim with the FFmpeg shared libraries, the Intel and AMD VA-API drivers, and the binary. It runs as a non-root user in the `video` and `render` groups, with a `HEALTHCHECK`. NVIDIA libraries are not shipped: the NVIDIA container runtime mounts them in. |
 
 GitHub Actions run five workflows; each action is pinned to a commit SHA:

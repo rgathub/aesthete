@@ -96,6 +96,13 @@ WORKDIR /src
 # Release build of the server.
 FROM dev AS build
 COPY Cargo.toml Cargo.lock ./
+# Dependencies first, in a layer that only a Cargo.toml or Cargo.lock change
+# rebuilds. The placeholder is cleaned away: cargo compares timestamps and could
+# otherwise take it for a finished build of the real source.
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release --locked \
+    && cargo clean --release --locked -p aesthete \
+    && rm -r src
 COPY src src
 COPY web web
 RUN cargo build --release --locked && strip target/release/aesthete
