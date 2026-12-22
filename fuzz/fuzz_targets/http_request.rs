@@ -10,6 +10,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 #[allow(dead_code)]
@@ -40,20 +41,31 @@ fn segments() -> &'static PathBuf {
     })
 }
 
+/// The thread that handles every connection. One thread per input would leave
+/// threads still exiting when libFuzzer looks for leaks, and grow its memory.
+fn handler() -> &'static Sender<TcpStream> {
+    static HANDLER: OnceLock<Sender<TcpStream>> = OnceLock::new();
+    HANDLER.get_or_init(|| {
+        let (sender, connections) = channel();
+        std::thread::spawn(move || {
+            for stream in connections {
+                let _ = server::handle(stream, segments(), LIMITS);
+            }
+        });
+        sender
+    })
+}
+
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     // A socket pair instead of loopback TCP, which would run out of ports.
     let (mut client, server) = UnixStream::pair().unwrap();
     let server = TcpStream::from(OwnedFd::from(server));
     let mut response = Vec::new();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let _ = server::handle(server, segments(), LIMITS);
-        });
-        // The server stops reading at its limit, so a write may fail.
-        let _ = client.write_all(data);
-        let _ = client.shutdown(Shutdown::Write);
-        let _ = client.read_to_end(&mut response);
-    });
+    handler().send(server).expect("the handler thread is gone");
+    // The server stops reading at its limit, so a write may fail.
+    let _ = client.write_all(data);
+    let _ = client.shutdown(Shutdown::Write);
+    let _ = client.read_to_end(&mut response);
     if response.is_empty() {
         return;
     }
