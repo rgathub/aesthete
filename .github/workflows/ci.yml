@@ -37,11 +37,12 @@ jobs:
       - name: Format
         run: docker run --rm -v "$PWD:/src" aesthete-dev cargo fmt --check
 
+      # The volume keeps the downloaded crates for the tests.
       - name: Clippy
-        run: docker run --rm -v "$PWD:/src" aesthete-dev cargo clippy --all-targets --locked -- -D warnings
+        run: docker run --rm -v "$PWD:/src" -v cargo-registry:/usr/local/cargo/registry aesthete-dev cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
-        run: docker run --rm -v "$PWD:/src" aesthete-dev cargo test --locked
+        run: docker run --rm -v "$PWD:/src" -v cargo-registry:/usr/local/cargo/registry aesthete-dev cargo test --locked
 
   image:
     name: Build & Smoke-test Image
@@ -70,7 +71,11 @@ jobs:
           cache-from: |
             type=gha,scope=dev
             type=gha,scope=runtime
-          cache-to: type=gha,scope=runtime,mode=max
+          # Only main saves: nothing else can read a pull request's cache, and
+          # they crowd the FFmpeg layers out of the 10 GB limit. The dev image
+          # above is saved from pull requests too, so one that changes FFmpeg
+          # does not rebuild it on every push.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=runtime,mode=max' || '' }}
 
       - name: Smoke test
         run: scripts/smoke-test.sh aesthete:ci aesthete-dev
