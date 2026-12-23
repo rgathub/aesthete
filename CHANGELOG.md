@@ -4,6 +4,9 @@
 
 - Fuzz targets for the HTTP server and the EXIF orientation reader, run by GitHub
   Actions with ClusterFuzzLite.
+- Docs: the README's Unraid section covers choosing CPU only, Intel/AMD or NVIDIA
+  when installing from Community Applications, and removing the old *GPU device*
+  field.
 
 ## [0.6.1] - 2026-12-21
 
