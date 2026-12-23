@@ -147,6 +147,8 @@ HLS settings:
   B-frames.
 - **`hls_flags`:**
   - `delete_segments`: old segments are deleted as new ones are added;
+  - `independent_segments`: the playlist tells players that each segment can be decoded on
+    its own;
   - `temp_file`: segments are written to a temporary file, then renamed into place;
   - `discont_start`: a restarted process begins with a discontinuity tag, so open players
     accept the timestamp reset.
