@@ -96,8 +96,8 @@ trait supplies the time, so tests can run the loop on a simulated clock.
 and nothing can interrupt it. The loop therefore never reads media itself. When the next
 chunk is late and the 2 s lead is used up, it repeats the frame on screen, with silence, in
 step with wall time. An item that delivers nothing for 60 s is skipped, and its thread is
-left to finish by itself. At most 4 such threads may be left over; after that the loop holds
-the picture until one of them returns.
+left to finish by itself; until it does, later passes skip that file at once. At most 4 such
+threads may be left over; after that the loop holds the picture until one of them returns.
 
 **Audio alignment.** Video and audio arrive from a source in whatever order the decoder
 produces them. The loop keeps the audio sample count within one 1024-sample chunk of the

@@ -228,6 +228,8 @@ struct Loader {
     /// Chunks, then `None` at the end of the item, or the error that ended it.
     rx: mpsc::Receiver<anyhow::Result<Option<Chunk>>>,
     thread: JoinHandle<()>,
+    /// The show gave up on it: it delivered nothing for the stall limit.
+    stalled: bool,
 }
 
 impl Loader {
@@ -264,7 +266,11 @@ impl Loader {
                     }
                 }
             })?;
-        Ok(Loader { rx, thread })
+        Ok(Loader {
+            rx,
+            thread,
+            stalled: false,
+        })
     }
 }
 
@@ -301,8 +307,9 @@ struct Show<'a> {
     last: Option<frame::Video>,
     /// How many of `video_frames` were such repeats.
     held_frames: u64,
-    /// Loaders the show gave up on or finished with that are still running.
-    stuck: Vec<JoinHandle<()>>,
+    /// Loaders the show gave up on or finished with that are still running,
+    /// with the item's path if it stalled.
+    stuck: Vec<(Option<PathBuf>, JoinHandle<()>)>,
     stall_limit: Duration,
 }
 
@@ -350,13 +357,27 @@ impl<'a> Show<'a> {
         position: usize,
         count: usize,
     ) -> anyhow::Result<()> {
+        self.stuck.retain(|(_, t)| !t.is_finished());
+        // One file that always hangs must not take another slot every pass.
+        if self
+            .stuck
+            .iter()
+            .any(|(path, _)| path.as_ref() == Some(&item.path))
+        {
+            anyhow::bail!("still stuck being read since an earlier pass");
+        }
         self.wait_for_loader_slot()?;
-        let loader = Loader::start(open, self.cfg, item, position, count)?;
-        let result = self.pump(&loader, &item.path);
-        let Loader { rx, thread } = loader;
+        let mut loader = Loader::start(open, self.cfg, item, position, count)?;
+        let result = self.pump(&mut loader, &item.path);
+        let Loader {
+            rx,
+            thread,
+            stalled,
+        } = loader;
         drop(rx); // unblocks a loader waiting to send
         if !thread.is_finished() {
-            self.stuck.push(thread);
+            self.stuck
+                .push((stalled.then(|| item.path.clone()), thread));
         }
         result
     }
@@ -366,7 +387,7 @@ impl<'a> Show<'a> {
     fn wait_for_loader_slot(&mut self) -> anyhow::Result<()> {
         let mut logged = false;
         loop {
-            self.stuck.retain(|t| !t.is_finished());
+            self.stuck.retain(|(_, t)| !t.is_finished());
             if self.stuck.len() < MAX_STUCK {
                 return Ok(());
             }
@@ -380,7 +401,8 @@ impl<'a> Show<'a> {
         }
     }
 
-    fn pump(&mut self, loader: &Loader, path: &Path) -> anyhow::Result<()> {
+    fn pump(&mut self, loader: &mut Loader, path: &Path) -> anyhow::Result<()> {
+        let frame = Duration::from_secs(1) / self.cfg.fps;
         let mut logged = false;
         loop {
             let asked = self.clock.now();
@@ -391,7 +413,7 @@ impl<'a> Show<'a> {
             let patience = if self.last.is_none() {
                 SEGMENT
             } else {
-                Duration::from_secs(4) / self.cfg.fps
+                frame * 4
             };
             let mut until = self
                 .due()
@@ -408,6 +430,7 @@ impl<'a> Show<'a> {
                 }
                 self.clock.sleep_until(until);
                 if self.clock.now().saturating_duration_since(asked) >= self.stall_limit {
+                    loader.stalled = true;
                     anyhow::bail!("no data for {:?}; the disk may be stuck", self.stall_limit);
                 }
                 if !logged {
@@ -415,7 +438,9 @@ impl<'a> Show<'a> {
                     logged = true;
                 }
                 self.hold().map_err(fatal)?;
-                until = self.due();
+                // When behind, catch up at double speed at most, leaving the
+                // loader some CPU time.
+                until = self.due().max(self.clock.now() + frame / 2);
             };
             match chunk {
                 Some(chunk) => self.write_chunk(chunk)?,
@@ -1146,6 +1171,36 @@ mod tests {
         assert_eq!(o.skipped, [media.path().join("b.png")]);
         assert!(o.messages[0].contains("no data for"), "{:?}", o.messages);
         assert!(check_continuous(&o, FPS) > 20, "nothing was held");
+    }
+
+    #[test]
+    fn file_that_always_hangs_takes_one_slot() {
+        let media = named_items(&["a.png", "b.png"]);
+        let c = cfg(media.path());
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let open = move |item: &Item, _: &Config, _: Caption| {
+            if item.path.ends_with("b.png") {
+                let _ = blocked.lock().unwrap().recv(); // until the test ends
+            }
+            Ok(fake_item(10))
+        };
+        let mut passes = 0;
+        let o = run_show_with(
+            &c,
+            &FakeClock::new(),
+            |ev, _| {
+                passes += usize::from(matches!(ev, Event::PassEnd));
+                passes == MAX_STUCK + 2
+            },
+            Arc::new(open),
+            Duration::from_millis(300),
+        );
+        drop(release);
+        assert_eq!(o.played.len(), MAX_STUCK + 2);
+        assert_eq!(o.skipped.len(), MAX_STUCK + 2);
+        assert!(o.messages[0].contains("no data for"), "{:?}", o.messages);
+        assert!(o.messages[1].contains("still stuck"), "{:?}", o.messages);
     }
 
     #[test]
