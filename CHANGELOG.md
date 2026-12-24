@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Docs: the README's settings for adding the container by hand on Unraid include the
+  restart policy.
+
 ## [0.6.2] - 2026-12-24
 
 - A slow or stuck disk no longer stops the stream. Each file is read and decoded on
