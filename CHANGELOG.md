@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-24
+
 - A slow or stuck disk no longer stops the stream. Each file is read and decoded on
   its own thread; while its data is late, the picture on screen is held. A file that
   delivers nothing for 60 s is skipped. Before, a read blocked for 30 s made the
