@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-24
+
 - `docker stop` and `docker restart` take effect at once. Before, the server ignored the
   stop signal, so Docker waited out its timeout and then killed it.
 - Docs: the README's settings for adding the container by hand on Unraid include the
