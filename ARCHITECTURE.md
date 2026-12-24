@@ -44,13 +44,15 @@ covers the development workflow.
 
 `main.rs` sets this up in order:
 
-1. Parse the configuration.
-2. Choose an encoder by running a test encode for each candidate.
-3. Create the segment folder, check its free space, and write its path to a note file for
+1. Block the stop signals and start the thread that waits for them (`signals.rs`), before
+   any other thread exists.
+2. Parse the configuration.
+3. Choose an encoder by running a test encode for each candidate.
+4. Create the segment folder, check its free space, and write its path to a note file for
    the health check.
-4. Open the sink.
-5. Start the HTTP server and the watchdog.
-6. Run the show loop on the main thread, forever.
+5. Open the sink.
+6. Start the HTTP server and the watchdog.
+7. Run the show loop on the main thread, forever.
 
 ## Modules
 
@@ -66,6 +68,7 @@ covers the development workflow.
 | `encoder.rs` | Encoder candidates and the shared H.264 encoder setup. |
 | `server.rs` | The read-only HTTP server. |
 | `storage.rs` | Reports where segments are stored and how much room is left. |
+| `signals.rs` | Exits at once on SIGTERM or SIGINT, which `docker stop` relies on. |
 | `watchdog.rs` | The in-process stall detector and the `--healthcheck` probe. |
 
 ## The show loop (`show.rs`)
