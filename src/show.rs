@@ -3,7 +3,8 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ffmpeg_next::{ChannelLayout, format, frame};
@@ -11,7 +12,7 @@ use ffmpeg_next::{ChannelLayout, format, frame};
 use crate::caption::format_caption;
 use crate::scanner::{Item, order, scan};
 use crate::sink::SAMPLE_RATE;
-use crate::source::{self, Chunk, Source, placeholder};
+use crate::source::{self, Chunk, Source, black_frame, placeholder};
 
 use crate::config::Config;
 use crate::sink::Sink;
@@ -65,24 +66,37 @@ pub fn run_with(
     clock: &dyn Clock,
     observe: &mut dyn FnMut(Event) -> bool,
 ) -> anyhow::Result<Sink> {
-    run_inner(cfg, sink, clock, observe, &source::open)
+    run_inner(
+        cfg,
+        sink,
+        clock,
+        observe,
+        Arc::new(source::open),
+        STALL_LIMIT,
+    )
 }
 
-type Opener<'o> = dyn Fn(
-        &Item,
-        &Config,
-        &dyn Fn(Option<(u32, u32)>) -> Option<String>,
-    ) -> anyhow::Result<Box<dyn Source>>
-    + 'o;
+/// Opens an item; shared with the loader threads.
+type Opener = Arc<
+    dyn Fn(
+            &Item,
+            &Config,
+            &dyn Fn(Option<(u32, u32)>) -> Option<String>,
+        ) -> anyhow::Result<Box<dyn Source>>
+        + Send
+        + Sync,
+>;
 
 fn run_inner(
     cfg: &Config,
     sink: Sink,
     clock: &dyn Clock,
     observe: &mut dyn FnMut(Event) -> bool,
-    open: &Opener,
+    open: Opener,
+    stall_limit: Duration,
 ) -> anyhow::Result<Sink> {
     let mut show = Show::new(cfg, sink, clock);
+    show.stall_limit = stall_limit;
     let mut scanner = Scanner::start(cfg);
     let mut last: Option<PathBuf> = None;
     loop {
@@ -116,18 +130,13 @@ fn run_inner(
         // Scan for the next pass while this one plays.
         scanner = Scanner::start(cfg);
         log::info!("starting a pass over {} items", items.len());
-        let pass_start = show.video_frames;
+        let pass_start = show.video_frames - show.held_frames;
         let count = items.len();
         for (i, item) in items.iter().enumerate() {
             if !observe(Event::Start(&item.path)) {
                 return Ok(show.sink);
             }
-            let caption = |size: Option<(u32, u32)>| {
-                cfg.caption
-                    .as_deref()
-                    .map(|fmt| format_caption(fmt, item, i + 1, count, size))
-            };
-            let result = open(item, cfg, &caption).and_then(|mut src| show.play(src.as_mut()));
+            let result = show.play_item(&open, item, i + 1, count);
             show.align_audio()?;
             let ev = match result {
                 Ok(()) => {
@@ -148,7 +157,7 @@ fn run_inner(
         if !observe(Event::PassEnd) {
             return Ok(show.sink);
         }
-        if show.video_frames == pass_start {
+        if show.video_frames - show.held_frames == pass_start {
             // Nothing played: keep the stream alive and pace the retry
             // instead of rescanning in a hot loop.
             log::warn!(
@@ -204,6 +213,61 @@ impl Scanner {
     }
 }
 
+/// Longest an item may deliver nothing before it is skipped.
+const STALL_LIMIT: Duration = Duration::from_secs(60);
+/// Decoded chunks an item may have waiting for the show loop.
+const LOADED_CHUNKS: usize = 8;
+/// Abandoned loaders that may still be stuck in a read; no further item is
+/// opened until one of them returns.
+const MAX_STUCK: usize = 4;
+
+/// One item being read and decoded on its own thread, so a blocked read (a
+/// saturated or failing disk, a lost network share) never stalls the stream.
+/// Dropping `rx` makes the thread stop at its next chunk.
+struct Loader {
+    /// Chunks, then `None` at the end of the item, or the error that ended it.
+    rx: mpsc::Receiver<anyhow::Result<Option<Chunk>>>,
+    thread: JoinHandle<()>,
+}
+
+impl Loader {
+    fn start(
+        open: &Opener,
+        cfg: &Config,
+        item: &Item,
+        position: usize,
+        count: usize,
+    ) -> anyhow::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(LOADED_CHUNKS);
+        let (open, cfg, item) = (open.clone(), cfg.clone(), item.clone());
+        let thread = std::thread::Builder::new()
+            .name("loader".into())
+            .spawn(move || {
+                let caption = |size: Option<(u32, u32)>| {
+                    cfg.caption
+                        .as_deref()
+                        .map(|fmt| format_caption(fmt, &item, position, count, size))
+                };
+                let mut src = match open(&item, &cfg, &caption) {
+                    Ok(src) => src,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                loop {
+                    let next = src.next();
+                    let more = matches!(next, Ok(Some(_)));
+                    // A send fails when the show has given up on this item.
+                    if tx.send(next).is_err() || !more {
+                        return;
+                    }
+                }
+            })?;
+        Ok(Loader { rx, thread })
+    }
+}
+
 /// With shuffle on, keep the item that just played from playing again
 /// first in the next pass.
 fn avoid_repeat(items: &mut [Item], last: Option<&Path>, shuffle: bool) {
@@ -233,6 +297,13 @@ struct Show<'a> {
     /// Source audio that arrived ahead of its video, released as video
     /// catches up.
     queue: VecDeque<frame::Audio>,
+    /// The frame on screen, repeated while the next one is late.
+    last: Option<frame::Video>,
+    /// How many of `video_frames` were such repeats.
+    held_frames: u64,
+    /// Loaders the show gave up on or finished with that are still running.
+    stuck: Vec<JoinHandle<()>>,
+    stall_limit: Duration,
 }
 
 impl<'a> Show<'a> {
@@ -246,6 +317,10 @@ impl<'a> Show<'a> {
             audio_samples: 0,
             silence_samples: 0,
             queue: VecDeque::new(),
+            last: None,
+            held_frames: 0,
+            stuck: Vec::new(),
+            stall_limit: STALL_LIMIT,
         }
     }
 
@@ -254,38 +329,157 @@ impl<'a> Show<'a> {
         (self.video_frames * SAMPLE_RATE as u64).div_ceil(self.cfg.fps as u64)
     }
 
-    /// Pump one source into the sink. Sink errors are fatal; source errors
-    /// are returned for the caller to log and skip (the counters keep the
-    /// stream continuous whatever was written).
+    /// Pump one source that needs no disk (a placeholder) into the sink.
+    /// Sink errors are fatal; source errors are returned for the caller to
+    /// log and skip (the counters keep the stream continuous whatever was
+    /// written).
     fn play(&mut self, src: &mut dyn Source) -> anyhow::Result<()> {
         while let Some(chunk) = src.next()? {
-            match chunk {
-                Chunk::Video(f) => {
-                    self.pace();
-                    self.release_queued().map_err(fatal)?;
-                    // Pad only when there is no real audio waiting: keep
-                    // audio within one chunk behind the video.
-                    while self.queue.is_empty()
-                        && self.audio_samples + CHUNK as u64 <= self.audio_needed()
-                    {
-                        self.write_silence().map_err(fatal)?;
+            self.write_chunk(chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Play one item, loaded on its own thread. While its data is late the
+    /// picture on screen is held; an item that stays silent for
+    /// `stall_limit` fails. Errors as for [`Show::play`].
+    fn play_item(
+        &mut self,
+        open: &Opener,
+        item: &Item,
+        position: usize,
+        count: usize,
+    ) -> anyhow::Result<()> {
+        self.wait_for_loader_slot()?;
+        let loader = Loader::start(open, self.cfg, item, position, count)?;
+        let result = self.pump(&loader, &item.path);
+        let Loader { rx, thread } = loader;
+        drop(rx); // unblocks a loader waiting to send
+        if !thread.is_finished() {
+            self.stuck.push(thread);
+        }
+        result
+    }
+
+    /// Hold the picture while `MAX_STUCK` old loaders are still running, so
+    /// a hung disk cannot pile up threads.
+    fn wait_for_loader_slot(&mut self) -> anyhow::Result<()> {
+        let mut logged = false;
+        loop {
+            self.stuck.retain(|t| !t.is_finished());
+            if self.stuck.len() < MAX_STUCK {
+                return Ok(());
+            }
+            if !logged {
+                log::warn!(
+                    "{MAX_STUCK} files are stuck being read; holding the picture until one returns"
+                );
+                logged = true;
+            }
+            self.hold().map_err(fatal)?;
+        }
+    }
+
+    fn pump(&mut self, loader: &Loader, path: &Path) -> anyhow::Result<()> {
+        let mut logged = false;
+        loop {
+            let asked = self.clock.now();
+            // Hold once the output's lead over wall time is used up. When it
+            // already is (a slow decoder), still give each chunk a few
+            // frames' time, so the output runs at a quarter speed at worst
+            // and never near the watchdog's limit.
+            let patience = if self.last.is_none() {
+                SEGMENT
+            } else {
+                Duration::from_secs(4) / self.cfg.fps
+            };
+            let mut until = self
+                .due()
+                .max(asked + patience)
+                .min(asked + self.stall_limit);
+            let chunk = loop {
+                let wait = until.saturating_duration_since(self.clock.now());
+                match loader.rx.recv_timeout(wait) {
+                    Ok(chunk) => break chunk?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        anyhow::bail!("the loader stopped unexpectedly")
                     }
-                    self.sink.write_video(&f).map_err(fatal)?;
-                    self.video_frames += 1;
                 }
-                Chunk::Audio(a) => {
-                    if !self.queue.is_empty()
-                        || self.audio_samples >= self.audio_needed() + CHUNK as u64
-                    {
-                        // Ahead of the video: hold it until video catches up.
-                        self.queue.push_back(a);
-                        if self.queue.len() > MAX_QUEUED_CHUNKS {
-                            self.queue.pop_front();
-                            log::warn!("audio more than 1 s ahead of video; dropping a chunk");
-                        }
-                    } else {
-                        self.write_source_audio(&a).map_err(fatal)?;
+                self.clock.sleep_until(until);
+                if self.clock.now().saturating_duration_since(asked) >= self.stall_limit {
+                    anyhow::bail!("no data for {:?}; the disk may be stuck", self.stall_limit);
+                }
+                if !logged {
+                    log::warn!("{} is slow to load; holding the picture", path.display());
+                    logged = true;
+                }
+                self.hold().map_err(fatal)?;
+                until = self.due();
+            };
+            match chunk {
+                Some(chunk) => self.write_chunk(chunk)?,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// Write one frame that repeats the picture on screen (black before the
+    /// first), with silence, at the moment it is due. Queued audio stays
+    /// queued: it belongs to frames still to come.
+    fn hold(&mut self) -> anyhow::Result<()> {
+        self.clock.sleep_until(self.due());
+        let f = self
+            .last
+            .take()
+            .unwrap_or_else(|| black_frame(self.cfg.width, self.cfg.height));
+        self.sink.write_video(&f)?;
+        self.last = Some(f);
+        self.video_frames += 1;
+        self.held_frames += 1;
+        while self.audio_samples + CHUNK as u64 <= self.audio_needed() {
+            self.write_silence()?;
+        }
+        Ok(())
+    }
+
+    /// When the output written so far runs out in wall time.
+    fn due(&self) -> Instant {
+        self.start + self.written()
+    }
+
+    fn written(&self) -> Duration {
+        Duration::from_secs_f64(self.video_frames as f64 / self.cfg.fps as f64)
+    }
+
+    fn write_chunk(&mut self, chunk: Chunk) -> anyhow::Result<()> {
+        match chunk {
+            Chunk::Video(f) => {
+                self.pace();
+                self.release_queued().map_err(fatal)?;
+                // Pad only when there is no real audio waiting: keep
+                // audio within one chunk behind the video.
+                while self.queue.is_empty()
+                    && self.audio_samples + CHUNK as u64 <= self.audio_needed()
+                {
+                    self.write_silence().map_err(fatal)?;
+                }
+                self.sink.write_video(&f).map_err(fatal)?;
+                self.last = Some(f);
+                self.video_frames += 1;
+            }
+            Chunk::Audio(a) => {
+                if !self.queue.is_empty()
+                    || self.audio_samples >= self.audio_needed() + CHUNK as u64
+                {
+                    // Ahead of the video: hold it until video catches up.
+                    self.queue.push_back(a);
+                    if self.queue.len() > MAX_QUEUED_CHUNKS {
+                        self.queue.pop_front();
+                        log::warn!("audio more than 1 s ahead of video; dropping a chunk");
                     }
+                } else {
+                    self.write_source_audio(&a).map_err(fatal)?;
                 }
             }
         }
@@ -342,7 +536,7 @@ impl<'a> Show<'a> {
     /// segment. After a slow decode the output is behind; no sleep then, so
     /// it catches up.
     fn pace(&self) {
-        let out = Duration::from_secs_f64(self.video_frames as f64 / self.cfg.fps as f64);
+        let out = self.written();
         if out > SEGMENT {
             let t = self.start + (out - SEGMENT);
             if t > self.clock.now() {
@@ -513,14 +707,15 @@ mod tests {
         clock: &FakeClock,
         stop: impl FnMut(&Event, &Outcome) -> bool,
     ) -> Outcome {
-        run_show_with(c, clock, stop, &source::open)
+        run_show_with(c, clock, stop, Arc::new(source::open), STALL_LIMIT)
     }
 
     fn run_show_with(
         c: &Config,
         clock: &FakeClock,
         mut stop: impl FnMut(&Event, &Outcome) -> bool,
-        open: &Opener,
+        open: Opener,
+        stall_limit: Duration,
     ) -> Outcome {
         let hls = tempfile::tempdir().unwrap();
         let keep = tempfile::tempdir().unwrap();
@@ -559,6 +754,7 @@ mod tests {
                 !stop(&ev, &o)
             },
             open,
+            stall_limit,
         )
         .unwrap();
         sink.finish().unwrap();
@@ -863,7 +1059,8 @@ mod tests {
             &c,
             &FakeClock::new(),
             |ev, _| matches!(ev, Event::PassEnd),
-            &open,
+            Arc::new(open),
+            STALL_LIMIT,
         );
         assert_eq!(
             o.played,
@@ -876,6 +1073,134 @@ mod tests {
             o.messages
         );
         assert_eq!(check_continuous(&o, FPS), 25);
+    }
+
+    type Caption<'a> = &'a dyn Fn(Option<(u32, u32)>) -> Option<String>;
+
+    fn fake_item(frames: usize) -> Box<dyn Source> {
+        Box::new(FakeSource {
+            frames,
+            audio_first: 0,
+            fail: false,
+            sent_v: 0,
+            sent_a: 0,
+        })
+    }
+
+    /// A folder whose (never opened) files give the scanner `names`.
+    fn named_items(names: &[&str]) -> tempfile::TempDir {
+        let media = tempfile::tempdir().unwrap();
+        for n in names {
+            std::fs::write(media.path().join(n), b"x").unwrap();
+        }
+        media
+    }
+
+    #[test]
+    fn slow_item_holds_the_picture_then_plays() {
+        let media = named_items(&["a.png", "b.png", "c.png"]);
+        let c = cfg(media.path());
+        let open = |item: &Item, _: &Config, _: Caption| {
+            if item.path.ends_with("b.png") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Ok(fake_item(10))
+        };
+        let o = run_show_with(
+            &c,
+            &FakeClock::new(),
+            |ev, _| matches!(ev, Event::PassEnd),
+            Arc::new(open),
+            STALL_LIMIT,
+        );
+        assert_eq!(o.played.len(), 3, "skipped: {:?}", o.messages);
+        let frames = check_continuous(&o, FPS);
+        // 1 s of lead when `b` is opened, so about 2 of its 3 s are held.
+        assert!((40..=60).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn stuck_item_is_skipped_and_the_show_goes_on() {
+        let media = named_items(&["a.png", "b.png", "c.png"]);
+        let c = cfg(media.path());
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = std::sync::Mutex::new(blocked);
+        let open = move |item: &Item, _: &Config, _: Caption| {
+            if item.path.ends_with("b.png") {
+                let _ = blocked.lock().unwrap().recv(); // until the test ends
+            }
+            Ok(fake_item(10))
+        };
+        let o = run_show_with(
+            &c,
+            &FakeClock::new(),
+            |ev, _| matches!(ev, Event::PassEnd),
+            Arc::new(open),
+            Duration::from_secs(2),
+        );
+        drop(release);
+        assert_eq!(
+            o.played,
+            [media.path().join("a.png"), media.path().join("c.png")]
+        );
+        assert_eq!(o.skipped, [media.path().join("b.png")]);
+        assert!(o.messages[0].contains("no data for"), "{:?}", o.messages);
+        assert!(check_continuous(&o, FPS) > 20, "nothing was held");
+    }
+
+    #[test]
+    fn stuck_loaders_are_capped() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let names: Vec<String> = (0..8).map(|i| format!("{i}.png")).collect();
+        let media = named_items(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let c = cfg(media.path());
+        let released = Arc::new(AtomicBool::new(false));
+        let (now, most) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+        let (rel, top) = (released.clone(), most.clone());
+        let open = move |_: &Item, _: &Config, _: Caption| {
+            top.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+            while !rel.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            now.fetch_sub(1, SeqCst);
+            Ok(fake_item(10))
+        };
+        // Free the "disk" well after the cap is reached; the show only
+        // finishes the pass if it was still running then.
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            released.store(true, SeqCst);
+        });
+        let o = run_show_with(
+            &c,
+            &FakeClock::new(),
+            |ev, _| matches!(ev, Event::PassEnd),
+            Arc::new(open),
+            Duration::from_millis(300),
+        );
+        timer.join().unwrap();
+        assert_eq!(most.load(SeqCst), MAX_STUCK);
+        assert_eq!(o.skipped.len(), MAX_STUCK, "{:?}", o.messages);
+        assert_eq!(o.played.len(), names.len() - MAX_STUCK);
+    }
+
+    #[test]
+    fn panicking_loader_skips_only_its_item() {
+        let media = named_items(&["a.png", "b.png"]);
+        let c = cfg(media.path());
+        let open = |item: &Item, _: &Config, _: Caption| {
+            assert!(!item.path.ends_with("a.png"), "bad file");
+            Ok(fake_item(10))
+        };
+        let o = run_show_with(
+            &c,
+            &FakeClock::new(),
+            |ev, _| matches!(ev, Event::PassEnd),
+            Arc::new(open),
+            STALL_LIMIT,
+        );
+        assert_eq!(o.skipped, [media.path().join("a.png")]);
+        assert_eq!(o.played, [media.path().join("b.png")]);
     }
 
     #[test]

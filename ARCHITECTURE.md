@@ -26,8 +26,8 @@ covers the development workflow.
                     └──────────────┘          │  to wall time│
                                               └──────┬───────┘
                                     one source per   │  frames + audio chunks
-                                    item, opened ──► │  (no timestamps)
-                                    in turn          ▼
+                                    item, on its ──► │  (no timestamps)
+                                    own thread       ▼
                                               ┌──────────────┐
                                               │ sink         │  one encoder + hls muxer
                                               │ owns all PTS │  for the process lifetime
@@ -83,13 +83,21 @@ The loop repeats in passes:
 5. If no item in the pass played, show a "No playable media" placeholder for 60 s instead
    of rescanning in a tight loop.
 
-Each item is opened as a source and pumped into the sink. When an item fails to open or
+Each item is opened as a source on a loader thread of its own, which passes its chunks to
+the loop through a queue of 8. When an item fails to open or
 decode, it is logged and skipped. Only `SinkFailed`, an encoder or muxer error, ends the
 loop, and then the process exits so that Docker restarts it.
 
 **Pacing.** The loop counts the video frames it has written. Before writing each frame,
 it waits until that frame is at most one segment (2 s) ahead of wall time. The `Clock`
 trait supplies the time, so tests can run the loop on a simulated clock.
+
+**Slow disks.** A read from a saturated disk or a lost network share can block for minutes,
+and nothing can interrupt it. The loop therefore never reads media itself. When the next
+chunk is late and the 2 s lead is used up, it repeats the frame on screen, with silence, in
+step with wall time. An item that delivers nothing for 60 s is skipped, and its thread is
+left to finish by itself. At most 4 such threads may be left over; after that the loop holds
+the picture until one of them returns.
 
 **Audio alignment.** Video and audio arrive from a source in whatever order the decoder
 produces them. The loop keeps the audio sample count within one 1024-sample chunk of the

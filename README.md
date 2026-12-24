@@ -12,9 +12,9 @@ Raspberry Pi.
 - Screens need nothing special: a browser, VLC or mpv.
 - Pictures and videos, with their sound, in the same show.
 - H.264 encoding on Intel/AMD (VA-API) or NVIDIA (NVENC) GPUs, software fallback (OpenH264).
-- Built to run unattended: files that fail to decode (or were deleted) are skipped, the
-  folder is rescanned in the background for the next pass, and a watchdog restarts a stuck
-  stream.
+- Built to run unattended: files that fail to decode (or were deleted) are skipped, a slow
+  disk only holds the current picture for longer, the folder is rescanned in the background
+  for the next pass, and a watchdog restarts a stuck stream.
 - Optional mute (`MUTE=1`) for a silent show.
 - Nothing on the network can change the show: no remote, no API, no controls.
 
@@ -253,6 +253,8 @@ order and the last item of a pass is never first in the next.
   as a discontinuity, which current players handle; if an older player stays frozen, reload
   the stream on it.
 - **A file never shows:** it was skipped; search the log for `skipping`.
+- **A picture stays up too long:** the log says `is slow to load` when the next file is late
+  because the disk or network share is busy. A file that delivers nothing for 60 s is skipped.
 - **Stuttering in software mode:** OpenH264 at 1080p30 needs a reasonably modern CPU; try
   `RESOLUTION=1280x720` or `FPS=25`.
 
