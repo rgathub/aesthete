@@ -111,6 +111,7 @@ that must be present:
 |---------|-------|
 | Port | `8080` → container `8080` |
 | Path | host `/mnt/user/media` (your share, absolute) → container `/media`, read-only |
+| Restart policy | Extra parameters `--restart unless-stopped`, together with any GPU option below; without it the container stays off if aesthete stops |
 | Intel/AMD GPU | Extra parameters `--device=/dev/dri` (add `--group-add <gid>` if `stat -c %g /dev/dri/renderD128` is not in the image's `video`/`render` groups) |
 | NVIDIA GPU (*Nvidia Driver* plugin) | Extra parameters `--runtime=nvidia`; variables `NVIDIA_VISIBLE_DEVICES=all` (or the GPU UUID shown by the plugin) and `NVIDIA_DRIVER_CAPABILITIES=all` |
 
