@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- A slow or stuck disk no longer stops the stream. Each file is read and decoded on
+  its own thread; while its data is late, the picture on screen is held. A file that
+  delivers nothing for 60 s is skipped. Before, a read blocked for 30 s made the
+  watchdog stop the server.
 - Fuzz targets for the HTTP server and the EXIF orientation reader, run by GitHub
   Actions with ClusterFuzzLite.
 - Docs: the README's Unraid section covers choosing CPU only, Intel/AMD or NVIDIA

@@ -364,7 +364,7 @@ fn drain_video_sink(
     }
 }
 
-fn black_frame(w: u32, h: u32) -> frame::Video {
+pub fn black_frame(w: u32, h: u32) -> frame::Video {
     let mut f = frame::Video::new(format::Pixel::YUV420P, w, h);
     f.data_mut(0).fill(16);
     f.data_mut(1).fill(128);
