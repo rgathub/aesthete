@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- The release workflow uses `action-gh-release` 3.1.1.
+
 ## [0.7.0] - 2026-12-27
 
 - New `PASSWORD` setting: the show is served only under `/<password>/`, which works in
