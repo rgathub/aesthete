@@ -44,19 +44,21 @@ covers the development workflow.
 
 `main.rs` sets this up in order:
 
-1. Parse the configuration.
-2. Choose an encoder by running a test encode for each candidate.
-3. Create the segment folder, check its free space, and write its path to a note file for
+1. Block the stop signals and start the thread that waits for them (`signals.rs`), before
+   any other thread exists.
+2. Parse the configuration.
+3. Choose an encoder by running a test encode for each candidate.
+4. Create the segment folder, check its free space, and write its path to a note file for
    the health check.
-4. Open the sink.
-5. Start the HTTP server and the watchdog.
-6. Run the show loop on the main thread, forever.
+5. Open the sink.
+6. Start the HTTP server and the watchdog.
+7. Run the show loop on the main thread, forever.
 
 ## Modules
 
 | Module | Role |
 |--------|------|
-| `config.rs` | Settings. Each is a clap argument that can also come from an environment variable (`MEDIA`, `DELAY`, `SHUFFLE`, `RECURSIVE`, `SORT`, `ENCODER`, `GPU`, `RESOLUTION`, `FPS`, `CAPTION`, `PORT`, `HLS_DIR`, `MUTE`). |
+| `config.rs` | Settings. Each is a clap argument that can also come from an environment variable (`MEDIA`, `DELAY`, `SHUFFLE`, `RECURSIVE`, `SORT`, `ENCODER`, `GPU`, `RESOLUTION`, `FPS`, `CAPTION`, `PORT`, `HLS_DIR`, `MUTE`, `PASSWORD`). |
 | `scanner.rs` | Walks the media folder, and decides from the file extension whether each item is a picture or a video. |
 | `show.rs` | The show loop: ordering, pacing, audio alignment, skipping and placeholders. |
 | `source.rs` | Decodes one item into output-ready frames and audio. |
@@ -66,6 +68,7 @@ covers the development workflow.
 | `encoder.rs` | Encoder candidates and the shared H.264 encoder setup. |
 | `server.rs` | The read-only HTTP server. |
 | `storage.rs` | Reports where segments are stored and how much room is left. |
+| `signals.rs` | Exits at once on SIGTERM or SIGINT, which `docker stop` relies on. |
 | `watchdog.rs` | The in-process stall detector and the `--healthcheck` probe. |
 
 ## The show loop (`show.rs`)
@@ -188,6 +191,13 @@ request per connection. Routes are exact:
 The web files are compiled into the binary. Every response allows any origin (CORS
 `*`), so casting pages and TV apps can load the stream, and carries
 `X-Content-Type-Options: nosniff`.
+
+**Password.** With `PASSWORD` set, the same routes exist only under `/<password>/`, and
+every other path is a `404` sent after 1 s, the same response as for an unknown file. The
+password is in the path because that works in every player: the playlist and the page name
+their files relatively, so all later requests carry it too. A cookie, a login or a query
+string would not reach the segments in many players. Links in `web/` must therefore stay
+relative.
 
 **Limits on untrusted clients.** No client can hold resources for long:
 

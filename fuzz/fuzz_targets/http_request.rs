@@ -49,7 +49,7 @@ fn handler() -> &'static Sender<TcpStream> {
         let (sender, connections) = channel();
         std::thread::spawn(move || {
             for stream in connections {
-                let _ = server::handle(stream, segments(), LIMITS);
+                let _ = server::handle(stream, segments(), None, LIMITS);
             }
         });
         sender

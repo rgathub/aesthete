@@ -5,6 +5,7 @@ mod exif;
 mod scanner;
 mod server;
 mod show;
+mod signals;
 mod sink;
 mod source;
 mod storage;
@@ -27,6 +28,7 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(if fresh { 0 } else { 1 });
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    signals::exit_on_stop()?;
     let config = Config::parse_from(std::env::args_os())?;
     log::info!("config: {config:?}");
     ffmpeg_next::init()?;
@@ -42,7 +44,8 @@ fn main() -> anyhow::Result<()> {
         log::warn!("cannot note the segment folder for the healthcheck: {e}");
     }
     let sink = sink::Sink::open(&dir, &config, &enc)?;
-    server::serve(dir.clone(), config.port)?;
+    let password = config.password.as_ref().map(|p| p.as_str().to_string());
+    server::serve(dir.clone(), config.port, password)?;
     watchdog::spawn(dir, STALE_AFTER);
     show::run(config, sink, show::RealClock)
 }

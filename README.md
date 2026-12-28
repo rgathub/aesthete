@@ -111,6 +111,7 @@ that must be present:
 |---------|-------|
 | Port | `8080` → container `8080` |
 | Path | host `/mnt/user/media` (your share, absolute) → container `/media`, read-only |
+| Restart policy | Extra parameters `--restart unless-stopped`, together with any GPU option below; without it the container stays off if aesthete stops |
 | Intel/AMD GPU | Extra parameters `--device=/dev/dri` (add `--group-add <gid>` if `stat -c %g /dev/dri/renderD128` is not in the image's `video`/`render` groups) |
 | NVIDIA GPU (*Nvidia Driver* plugin) | Extra parameters `--runtime=nvidia`; variables `NVIDIA_VISIBLE_DEVICES=all` (or the GPU UUID shown by the plugin) and `NVIDIA_DRIVER_CAPABILITIES=all` |
 
@@ -157,6 +158,7 @@ Every setting is an environment variable with a matching command-line option
 | `PORT`       | `--port`       | `8080`      | HTTP port inside the container. |
 | `HLS_DIR`    | `--hls-dir`    | `/dev/shm/hls` | Folder for the live segments. The default is RAM (Docker's `/dev/shm`, no setup needed, uses about 10 MB); `/tmp/hls` writes them to disk instead. The log shows which, and how much room is left. |
 | `MUTE`       | `--mute`       | `0`         | `1` replaces all sound with silence. The stream keeps a silent audio track, so players behave the same. |
+| `PASSWORD`   | `--password`   | unset       | Serves the show only under `/<password>/` (see [Password](#password)). 8 to 128 characters: letters, digits, `_` and `-`. |
 
 `RUST_LOG` (default `info`) sets the log level. `aesthete --help` lists the options.
 
@@ -210,6 +212,25 @@ AAC-LC 48 kHz stereo in 2-second MPEG-TS segments, which all of the above decode
 The playlist and segments are served with `Access-Control-Allow-Origin: *`, so web players on
 other addresses (casting pages, TV web apps) can load them too.
 
+### Password
+
+Set `PASSWORD` to put the show at an address that only people who know the password can
+open. With `PASSWORD=Living_room-1`:
+
+- browsers open `http://<server>:8080/Living_room-1/`;
+- VLC, mpv and other players open `http://<server>:8080/Living_room-1/live.m3u8`.
+
+Every other address, including `http://<server>:8080/`, answers with a plain "not found",
+after a second's wait that slows down guessing. Common words and number runs can still be
+guessed, so pick something longer and less obvious. The password is case-sensitive. It is part
+of the address, so it works in any player that can open a link.
+
+It keeps casual visitors on your network out, and no more than that. The connection is not
+encrypted, the address stays in browser histories and players' recent lists, and changing
+the password means entering the new address on every screen. Don't expose aesthete to the
+internet with only a password; use a VPN, or a reverse proxy with HTTPS. A proxy's own
+access log will contain the password.
+
 ## Formats
 
 - **Pictures:** JPEG, PNG, GIF (animated GIFs animate), WebP, AVIF, BMP, TIFF, HEIC/HEIF.
@@ -236,7 +257,9 @@ order and the last item of a pass is never first in the next.
 ## Troubleshooting
 
 - **Black page / "cannot play":** check `http://<server>:8080/live.m3u8` returns a playlist.
-  If it returns 404, the stream has not started yet; look at `docker compose logs`.
+  If it returns 404, the stream has not started yet; look at `docker compose logs`. With
+  `PASSWORD` set, it is also 404 unless the address contains the
+  [password](#password).
 - **Software encoding although a GPU is present:** the log says why the device failed its
   test encode. Usual causes: `/dev/dri` not passed in, the render node's group not added
   (`group_add`), or, for NVIDIA, the container toolkit missing.
@@ -287,7 +310,7 @@ release workflow built them. To check one with the [GitHub CLI](https://cli.gith
 in the version you use:
 
 ```sh
-version=0.6.1
+version=0.7.0
 gh attestation verify "oci://ghcr.io/rgathub/aesthete:$version" --repo rgathub/aesthete \
   --signer-workflow rgathub/aesthete/.github/workflows/release.yml \
   --source-ref "refs/tags/v$version"

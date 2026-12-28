@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+- New `PASSWORD` setting: the show is served only under `/<password>/`, which works in
+  browsers, VLC, mpv and TV players alike. Every other address is a plain 404.
+
+## [0.6.3] - 2026-12-24
+
+- `docker stop` and `docker restart` take effect at once. Before, the server ignored the
+  stop signal, so Docker waited out its timeout and then killed it.
+- Docs: the README's settings for adding the container by hand on Unraid include the
+  restart policy.
+
+## [0.6.2] - 2026-12-24
+
 - A slow or stuck disk no longer stops the stream. Each file is read and decoded on
   its own thread; while its data is late, the picture on screen is held. A file that
   delivers nothing for 60 s is skipped. Before, a read blocked for 30 s made the

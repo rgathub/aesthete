@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Smoke-tests a built runtime image: generates two pictures and a short video
 # with the dev image's FFmpeg, runs the server with the software encoder, and
-# checks the playlist, one segment, the player page and the health status.
+# checks the playlist, one segment, the player page, the health status and that
+# the container stops when asked.
 #
 #   scripts/smoke-test.sh <runtime-image> <dev-image>
 set -euo pipefail
@@ -54,4 +55,9 @@ curl -fsS -o "$MEDIA/seg.ts" "$base/$segment" || fail "segment $segment not serv
 [ "$(head -c1 "$MEDIA/seg.ts" | od -An -tx1 | tr -d ' ')" = 47 ] || fail "segment is not MPEG-TS"
 curl -fsS "$base/" | grep -q '<video' || fail "player page not served"
 
-echo "smoke test passed: healthy, $segment served"
+# A server that ignores SIGTERM is killed after the timeout, with exit code 137.
+docker stop -t 10 "$NAME" >/dev/null || fail "docker stop failed"
+code=$(docker inspect -f '{{.State.ExitCode}}' "$NAME")
+[ "$code" = 0 ] || fail "exit code $code after docker stop"
+
+echo "smoke test passed: healthy, $segment served, stopped cleanly"

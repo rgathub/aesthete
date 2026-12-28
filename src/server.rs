@@ -1,6 +1,8 @@
 //! Minimal read-only HTTP server: player page, hls.js, playlist and segments.
 //! Only exact routes are served; segment names must match `[A-Za-z0-9_-]+.ts`
-//! and are read from the HLS directory only.
+//! and are read from the HLS directory only. With a password, the same routes
+//! exist only under `/<password>/`, which any player that takes an address can
+//! use; every other path is a plain 404.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -46,15 +48,27 @@ const LIMITS: Limits = Limits {
     write: WRITE_TIMEOUT,
     response: RESPONSE_DEADLINE,
 };
+/// How long a request without the right password waits for its 404, which
+/// slows guessing down: the connection caps then allow about 64 guesses a
+/// second from one address. It holds its connection slot for less
+/// time than an idle connection may.
+const WRONG_PASSWORD_DELAY: Duration = Duration::from_secs(1);
+
 /// Longest request head accepted.
 const MAX_HEAD: usize = 8 * 1024;
 
-/// Bind `0.0.0.0:port` and serve `dir` on a background thread.
-pub fn serve(dir: PathBuf, port: u16) -> anyhow::Result<JoinHandle<()>> {
-    serve_with(dir, port, LIMITS)
+/// Bind `0.0.0.0:port` and serve `dir` on a background thread, under
+/// `/<password>/` if there is a password.
+pub fn serve(dir: PathBuf, port: u16, password: Option<String>) -> anyhow::Result<JoinHandle<()>> {
+    serve_with(dir, port, password, LIMITS)
 }
 
-fn serve_with(dir: PathBuf, port: u16, limits: Limits) -> anyhow::Result<JoinHandle<()>> {
+fn serve_with(
+    dir: PathBuf,
+    port: u16,
+    password: Option<String>,
+    limits: Limits,
+) -> anyhow::Result<JoinHandle<()>> {
     let listener = TcpListener::bind(("0.0.0.0", port))
         .map_err(|e| anyhow::anyhow!("cannot listen on port {port}: {e}"))?;
     log::info!("HTTP server listening on port {port}");
@@ -75,12 +89,13 @@ fn serve_with(dir: PathBuf, port: u16, limits: Limits) -> anyhow::Result<JoinHan
                 continue;
             }
             let dir = dir.clone();
+            let password = password.clone();
             // One thread per connection; the timeouts bound how long a slow
             // client can keep it.
             std::thread::spawn(move || {
                 let _slot = Slot; // released even if `handle` panics
                 let _per_ip = per_ip;
-                if let Err(e) = handle(stream, &dir, limits) {
+                if let Err(e) = handle(stream, &dir, password.as_deref(), limits) {
                     log::debug!("HTTP connection ended: {e}");
                 }
             });
@@ -99,6 +114,42 @@ fn is_segment_name(name: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Where a request path leads once the password is taken off its front.
+#[derive(Debug, PartialEq)]
+enum Route<'a> {
+    /// The path to serve, as it would be without a password.
+    Serve(&'a str),
+    /// `/<password>` without the final slash, which the page's relative
+    /// links need.
+    AddSlash,
+    WrongPassword,
+}
+
+fn route<'a>(path: &'a str, password: Option<&str>) -> Route<'a> {
+    let Some(password) = password else {
+        return Route::Serve(path);
+    };
+    let Some(inner) = path.strip_prefix('/') else {
+        return Route::WrongPassword;
+    };
+    let end = inner.find('/').unwrap_or(inner.len());
+    let (guess, rest) = inner.split_at(end);
+    if !same_secret(guess.as_bytes(), password.as_bytes()) {
+        Route::WrongPassword
+    } else if rest.is_empty() {
+        Route::AddSlash
+    } else {
+        Route::Serve(rest)
+    }
+}
+
+/// Equality that takes as long wherever the first difference is, so response
+/// times do not give a password away byte by byte.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y))) == 0
 }
 
 /// Cap on concurrently open connections.
@@ -205,7 +256,12 @@ impl Write for Deadline {
 }
 
 /// Serve one request, then close the connection. Also called by the fuzz target.
-pub(crate) fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::Result<()> {
+pub(crate) fn handle(
+    stream: TcpStream,
+    dir: &Path,
+    password: Option<&str>,
+    limits: Limits,
+) -> std::io::Result<()> {
     // The whole head must arrive within `limits.read`, and at most MAX_HEAD
     // bytes of it are ever buffered.
     let head_in = Deadline::new(stream.try_clone()?, limits.read, limits.read);
@@ -251,6 +307,19 @@ pub(crate) fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::
         return write_response(&mut stream, false, 405, &[("Allow", "GET, HEAD")], &[]);
     }
     let path = target.split('?').next().unwrap_or("");
+    let path = match route(path, password) {
+        Route::Serve(path) => path,
+        Route::AddSlash => {
+            // Relative, so it also holds behind a proxy that adds a prefix.
+            let to = format!("{}/", password.unwrap_or_default());
+            let headers = [("Location", to.as_str()), ("Cache-Control", "no-cache")];
+            return write_response(&mut stream, head, 302, &headers, &[]);
+        }
+        Route::WrongPassword => {
+            std::thread::sleep(WRONG_PASSWORD_DELAY);
+            return write_response(&mut stream, false, 404, &[], &[]);
+        }
+    };
     let file = |p: PathBuf| std::fs::read(p).ok();
     let (ctype, cache, body): (&str, &str, Option<std::borrow::Cow<[u8]>>) = match path {
         "/" => (
@@ -291,12 +360,15 @@ pub(crate) fn handle(stream: TcpStream, dir: &Path, limits: Limits) -> std::io::
                 ("Content-Type", ctype),
                 ("Cache-Control", cache),
                 // Lets players on other origins (casting pages, TV web apps)
-                // load the stream; everything served here is public anyway.
+                // load the stream. A password is in the address, so a page that
+                // does not know it still gets nothing.
                 ("Access-Control-Allow-Origin", "*"),
                 ("X-Content-Type-Options", "nosniff"),
             ];
             if path == "/" {
                 headers.push(("Content-Security-Policy", PAGE_CSP));
+                // The address may hold the password.
+                headers.push(("Referrer-Policy", "no-referrer"));
             }
             write_response(&mut stream, head, 200, &headers, &body)
         }
@@ -313,6 +385,7 @@ fn write_response(
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
+        302 => "Found",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -369,13 +442,94 @@ mod tests {
     }
 
     fn start() -> (tempfile::TempDir, u16) {
+        start_with(None)
+    }
+
+    fn start_with(password: Option<&str>) -> (tempfile::TempDir, u16) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("live.m3u8"), "#EXTM3U\n").unwrap();
         std::fs::write(dir.path().join("seg1.ts"), [0x47u8, 0, 1, 2]).unwrap();
         std::fs::write(dir.path().join("secret.txt"), "nope").unwrap();
         let port = free_port();
-        serve(dir.path().to_path_buf(), port).unwrap();
+        serve(dir.path().to_path_buf(), port, password.map(Into::into)).unwrap();
         (dir, port)
+    }
+
+    const PASSWORD: &str = "Living_room-1";
+
+    #[test]
+    fn password_serves_everything_under_its_path() {
+        let (_d, p) = start_with(Some(PASSWORD));
+        for file in [
+            "",
+            "live.m3u8",
+            "seg1.ts",
+            "hls.min.js",
+            "player.js",
+            "player.css",
+            "live.m3u8?x=1",
+        ] {
+            let (st, _, body) = req(p, "GET", &format!("/{PASSWORD}/{file}"));
+            assert!(st.contains("200") && !body.is_empty(), "{file}: {st}");
+        }
+        for file in ["secret.txt", "../seg1.ts", "/seg1.ts", "gone.ts"] {
+            let (st, _, _) = req(p, "GET", &format!("/{PASSWORD}/{file}"));
+            assert!(st.contains("404"), "{file}: {st}");
+        }
+    }
+
+    #[test]
+    fn without_the_password_every_path_is_the_same_404() {
+        let (_d, p) = start_with(Some(PASSWORD));
+        let (_open_dir, open) = start();
+        let unknown = req(open, "GET", "/nothing-here");
+        assert!(unknown.0.contains("404"), "{}", unknown.0);
+        std::thread::scope(|s| {
+            for path in [
+                "/",
+                "/live.m3u8",
+                "/seg1.ts",
+                "/player.js",
+                "/hls.min.js",
+                "/wrong-guess/",
+                "/wrong-guess/live.m3u8",
+                "/living_room-1/live.m3u8",
+                "/Living_room-/live.m3u8",
+                "/Living_room-12/live.m3u8",
+                "//Living_room-1/live.m3u8",
+                "/?password=Living_room-1",
+                "Living_room-1/live.m3u8",
+            ] {
+                let unknown = &unknown;
+                s.spawn(move || {
+                    let started = Instant::now();
+                    assert_eq!(&req(p, "GET", path), unknown, "{path}");
+                    assert!(started.elapsed() >= WRONG_PASSWORD_DELAY, "{path}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn password_without_its_slash_redirects() {
+        let (_d, p) = start_with(Some(PASSWORD));
+        let (st, h, _) = req(p, "GET", &format!("/{PASSWORD}"));
+        assert!(st.contains("302"), "{st}");
+        // `raw` lowercases the headers.
+        assert!(h.contains("location: living_room-1/\r\n"), "{h}");
+    }
+
+    #[test]
+    fn page_uses_relative_links_only() {
+        // Absolute ones would leave out the password.
+        for text in [INDEX_HTML, PLAYER_JS] {
+            for bad in ["src=\"/", "href=\"/", "'/live"] {
+                assert!(!text.contains(bad), "{bad}");
+            }
+        }
+        let (_d, p) = start_with(Some(PASSWORD));
+        let (_, h, _) = req(p, "GET", &format!("/{PASSWORD}/"));
+        assert!(h.contains("referrer-policy: no-referrer"), "{h}");
     }
 
     #[test]
@@ -501,7 +655,7 @@ mod tests {
         // Far larger than the socket buffers, so the client must read it.
         std::fs::write(dir.path().join("big.ts"), vec![0x47u8; 32 * 1024 * 1024]).unwrap();
         let port = free_port();
-        serve_with(dir.path().to_path_buf(), port, limits).unwrap();
+        serve_with(dir.path().to_path_buf(), port, None, limits).unwrap();
         (dir, port)
     }
 
@@ -684,9 +838,9 @@ mod tests {
         assert!(!page.contains("<style"), "inline style");
         assert!(!page.contains("<script>"), "inline script");
         for tag in [
-            "<script src=\"/hls.min.js\">",
-            "<script src=\"/player.js\">",
-            "href=\"/player.css\"",
+            "<script src=\"hls.min.js\">",
+            "<script src=\"player.js\">",
+            "href=\"player.css\"",
         ] {
             assert!(page.contains(tag), "{tag}");
         }
