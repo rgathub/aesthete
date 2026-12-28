@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
 - New `PASSWORD` setting: the show is served only under `/<password>/`, which works in
   browsers, VLC, mpv and TV players alike. Every other address is a plain 404.
 
