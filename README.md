@@ -221,7 +221,8 @@ open. With `PASSWORD=Living_room-1`:
 - VLC, mpv and other players open `http://<server>:8080/Living_room-1/live.m3u8`.
 
 Every other address, including `http://<server>:8080/`, answers with a plain "not found",
-after a second's wait that slows down guessing. The password is case-sensitive. It is part
+after a second's wait that slows down guessing. Common words and number runs can still be
+guessed, so pick something longer and less obvious. The password is case-sensitive. It is part
 of the address, so it works in any player that can open a link.
 
 It keeps casual visitors on your network out, and no more than that. The connection is not

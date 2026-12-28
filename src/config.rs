@@ -144,7 +144,12 @@ struct Args {
     mute: bool,
     /// Serve the show only under /<password>/ (8 to 128 of A-Z a-z 0-9 _ -)
     // Checked in `Config::parse_from`: clap's own errors would print the value.
-    #[arg(long, env = "PASSWORD", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "PASSWORD",
+        hide_env_values = true,
+        allow_hyphen_values = true
+    )]
     password: Option<String>,
 }
 
@@ -412,6 +417,15 @@ mod tests {
             let e = with_env(&[("PASSWORD", p)], || parse(&[]).unwrap_err());
             let e = format!("{e:?}");
             assert!(e.contains("--password") && !e.contains(p), "{e}");
+        }
+    }
+
+    #[test]
+    fn password_flag_may_start_with_hyphens() {
+        // Otherwise clap takes it for an unknown option and prints it.
+        for p in ["-Secret123", "--Secret123"] {
+            let c = with_env(&[], || parse(&["--password", p]).unwrap());
+            assert_eq!(c.password.unwrap().as_str(), p);
         }
     }
 

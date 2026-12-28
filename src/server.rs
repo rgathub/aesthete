@@ -48,8 +48,9 @@ const LIMITS: Limits = Limits {
     write: WRITE_TIMEOUT,
     response: RESPONSE_DEADLINE,
 };
-/// How long a request without the right password waits for its 404, so
-/// passwords cannot be guessed quickly. It holds its connection slot for less
+/// How long a request without the right password waits for its 404, which
+/// slows guessing down: the connection caps then allow about 64 guesses a
+/// second from one address. It holds its connection slot for less
 /// time than an idle connection may.
 const WRONG_PASSWORD_DELAY: Duration = Duration::from_secs(1);
 
