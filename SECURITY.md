@@ -17,10 +17,12 @@ once a fix is ready.
 
 ## Scope
 
-aesthete is meant for a trusted local network. Its HTTP server has no login and
-serves the stream to anyone who can reach the port, so don't expose it to the
+aesthete is meant for a trusted local network. Its HTTP server serves
+the stream to anyone who can reach the port, or, with `PASSWORD` set, to anyone
+who knows the password, over an unencrypted connection. Don't expose it to the
 internet. Within that, these are in scope:
 
+- getting the stream without the password when one is set;
 - reading files outside the HLS segment folder through the HTTP server;
 - media files that make aesthete run code, write outside its own folders, or
   stop the stream for good (rather than being skipped);

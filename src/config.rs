@@ -36,6 +36,40 @@ pub struct Config {
     pub port: u16,
     pub hls_dir: PathBuf,
     pub mute: bool,
+    pub password: Option<Password>,
+}
+
+/// The show's password. It is part of the stream's address, so it may hold
+/// only characters that need no escaping there. Its `Debug` form hides it:
+/// the settings are logged at start-up.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Password(String);
+
+impl Password {
+    const MIN: usize = 8;
+    const MAX: usize = 128;
+
+    /// The error never repeats the value, as it ends up in the log.
+    fn new(s: String) -> anyhow::Result<Self> {
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        anyhow::ensure!(
+            (Self::MIN..=Self::MAX).contains(&s.len()) && s.bytes().all(allowed),
+            "--password must be {} to {} characters, using only A-Z, a-z, 0-9, '_' and '-'",
+            Self::MIN,
+            Self::MAX
+        );
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<hidden>")
+    }
 }
 
 /// Where live segments go unless `HLS_DIR` says otherwise: Docker's
@@ -108,6 +142,10 @@ struct Args {
     /// Replace all sound with silence (0 or 1); the stream keeps its audio track
     #[arg(long, env = "MUTE", default_value = "0", action = clap::ArgAction::Set, value_parser = parse_bool)]
     mute: bool,
+    /// Serve the show only under /<password>/ (8 to 128 of A-Z a-z 0-9 _ -)
+    // Checked in `Config::parse_from`: clap's own errors would print the value.
+    #[arg(long, env = "PASSWORD", hide_env_values = true)]
+    password: Option<String>,
 }
 
 fn parse_bool(s: &str) -> Result<bool, String> {
@@ -162,6 +200,11 @@ impl Config {
             port: a.port,
             hls_dir: a.hls_dir,
             mute: a.mute,
+            password: a
+                .password
+                .filter(|p| !p.is_empty())
+                .map(Password::new)
+                .transpose()?,
         })
     }
 }
@@ -173,7 +216,7 @@ pub(crate) mod test_support {
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
-    const VARS: [&str; 13] = [
+    const VARS: [&str; 14] = [
         "MEDIA",
         "DELAY",
         "SHUFFLE",
@@ -187,6 +230,7 @@ pub(crate) mod test_support {
         "PORT",
         "HLS_DIR",
         "MUTE",
+        "PASSWORD",
     ];
 
     /// Holds the global env lock and clears all aesthete variables on entry
@@ -257,6 +301,7 @@ mod tests {
         assert_eq!(c.fps, 30);
         assert_eq!(c.caption, None);
         assert_eq!(c.port, 8080);
+        assert_eq!(c.password, None);
     }
 
     #[test]
@@ -340,6 +385,42 @@ mod tests {
         assert!(with_env(&[("MUTE", "1")], || parse(&[]).unwrap()).mute);
         assert!(with_env(&[], || parse(&["--mute", "1"]).unwrap()).mute);
         assert!(with_env(&[("MUTE", "2")], || parse(&[])).is_err());
+    }
+
+    #[test]
+    fn password_from_env_or_flag() {
+        let get = |c: Config| c.password.map(|p| p.as_str().to_string());
+        let c = with_env(&[("PASSWORD", "Living_room-1")], || parse(&[]).unwrap());
+        assert_eq!(get(c).as_deref(), Some("Living_room-1"));
+        let c = with_env(&[], || parse(&["--password", "12345678"]).unwrap());
+        assert_eq!(get(c).as_deref(), Some("12345678"));
+        let c = with_env(&[("PASSWORD", "")], || parse(&[]).unwrap());
+        assert_eq!(get(c), None, "empty means unset");
+    }
+
+    #[test]
+    fn bad_password_rejected_without_repeating_it() {
+        let long = "a".repeat(129);
+        for p in [
+            "short",
+            "has space",
+            "with/slash",
+            "pässword1",
+            "dots.dots",
+            &long,
+        ] {
+            let e = with_env(&[("PASSWORD", p)], || parse(&[]).unwrap_err());
+            let e = format!("{e:?}");
+            assert!(e.contains("--password") && !e.contains(p), "{e}");
+        }
+    }
+
+    #[test]
+    fn password_hidden_in_the_logged_config() {
+        let c = with_env(&[("PASSWORD", "Living_room-1")], || parse(&[]).unwrap());
+        let logged = format!("{c:?}");
+        assert!(logged.contains("password: Some(<hidden>)"), "{logged}");
+        assert!(!logged.contains("Living_room-1"), "{logged}");
     }
 
     #[test]

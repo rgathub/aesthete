@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- New `PASSWORD` setting: the show is served only under `/<password>/`, which works in
+  browsers, VLC, mpv and TV players alike. Every other address is a plain 404.
+
 ## [0.6.3] - 2026-12-24
 
 - `docker stop` and `docker restart` take effect at once. Before, the server ignored the

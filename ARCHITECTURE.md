@@ -58,7 +58,7 @@ covers the development workflow.
 
 | Module | Role |
 |--------|------|
-| `config.rs` | Settings. Each is a clap argument that can also come from an environment variable (`MEDIA`, `DELAY`, `SHUFFLE`, `RECURSIVE`, `SORT`, `ENCODER`, `GPU`, `RESOLUTION`, `FPS`, `CAPTION`, `PORT`, `HLS_DIR`, `MUTE`). |
+| `config.rs` | Settings. Each is a clap argument that can also come from an environment variable (`MEDIA`, `DELAY`, `SHUFFLE`, `RECURSIVE`, `SORT`, `ENCODER`, `GPU`, `RESOLUTION`, `FPS`, `CAPTION`, `PORT`, `HLS_DIR`, `MUTE`, `PASSWORD`). |
 | `scanner.rs` | Walks the media folder, and decides from the file extension whether each item is a picture or a video. |
 | `show.rs` | The show loop: ordering, pacing, audio alignment, skipping and placeholders. |
 | `source.rs` | Decodes one item into output-ready frames and audio. |
@@ -191,6 +191,13 @@ request per connection. Routes are exact:
 The web files are compiled into the binary. Every response allows any origin (CORS
 `*`), so casting pages and TV apps can load the stream, and carries
 `X-Content-Type-Options: nosniff`.
+
+**Password.** With `PASSWORD` set, the same routes exist only under `/<password>/`, and
+every other path is a `404` sent after 1 s, the same response as for an unknown file. The
+password is in the path because that works in every player: the playlist and the page name
+their files relatively, so all later requests carry it too. A cookie, a login or a query
+string would not reach the segments in many players. Links in `web/` must therefore stay
+relative.
 
 **Limits on untrusted clients.** No client can hold resources for long:
 

@@ -44,7 +44,8 @@ fn main() -> anyhow::Result<()> {
         log::warn!("cannot note the segment folder for the healthcheck: {e}");
     }
     let sink = sink::Sink::open(&dir, &config, &enc)?;
-    server::serve(dir.clone(), config.port)?;
+    let password = config.password.as_ref().map(|p| p.as_str().to_string());
+    server::serve(dir.clone(), config.port, password)?;
     watchdog::spawn(dir, STALE_AFTER);
     show::run(config, sink, show::RealClock)
 }

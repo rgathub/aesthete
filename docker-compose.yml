@@ -37,4 +37,5 @@ services:
       RESOLUTION: 1920x1080
       FPS: "30"
       # CAPTION: "%n (%u/%l)"
+      # PASSWORD: "change-me"        # show only at http://<host>:8080/<password>/
       TZ: Etc/UTC
