@@ -1,5 +1,6 @@
 (function () {
-  var SRC = '/live.m3u8';
+  // Relative: the page may be under a password's path.
+  var SRC = 'live.m3u8';
   var video = document.getElementById('v');
   var controls = document.getElementById('controls');
   var muteButton = document.getElementById('mute');
