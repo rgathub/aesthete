@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - The release workflow uses `action-gh-release` 3.1.1.
+- Docs: the README shows the OpenSSF Best Practices badge.
 
 ## [0.7.0] - 2026-12-27
 
